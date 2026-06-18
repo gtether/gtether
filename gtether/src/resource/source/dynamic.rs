@@ -14,7 +14,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::resource::id::ResourceId;
-use crate::resource::source::{ResourceDataResult, ResourceDataSource, ResourceSource};
+use crate::resource::source::{ResourceDataResult, ResourceSource};
 use crate::resource::watcher::ResourceWatcher;
 use crate::resource::ResourceLoadError;
 
@@ -176,16 +176,6 @@ impl<S: ResourceSource> ResourceSourceDynamic<S> {
 
 #[async_trait]
 impl<S: ResourceSource> ResourceSource for ResourceSourceDynamic<S> {
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-        for (idx, source) in self.state.sources.read().iter().enumerate() {
-            match source.hash(id) {
-                Some(s) => return Some(s.wrap(idx)),
-                None => continue,
-            }
-        }
-        None
-    }
-
     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
         for (idx, source) in self.state.sources.read().iter().enumerate() {
             match source.load(id).await {

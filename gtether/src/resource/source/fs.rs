@@ -22,7 +22,7 @@ use tracing::{info, warn};
 
 use crate::resource::id::ResourceId;
 use crate::resource::source::dynamic::{ResourceSourceDynamic, ResourceSourceDynamicHandle, ResourceSourceDynamicReadGuard, ResourceSourceDynamicWriteGuard};
-use crate::resource::source::{ResourceDataResult, ResourceDataSource, ResourceSource, SourceIndex};
+use crate::resource::source::{ResourceDataResult, ResourceSource, SourceIndex};
 use crate::resource::watcher::ResourceWatcher;
 
 /// Trait representing a [ResourceSource] that corresponds to a single file in a filesystem.
@@ -322,11 +322,6 @@ impl<S: ResourceSourceFile> ResourceSourceFiles<S> {
 
 #[async_trait]
 impl<S: ResourceSourceFile> ResourceSource for ResourceSourceFiles<S> {
-    #[inline]
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-        self.inner.hash(id)
-    }
-
     #[inline]
     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
         self.inner.load(id).await

@@ -447,14 +447,13 @@ impl<'a> ResourceManagerBuilder<'a> {
         let test_ctx = tests::ResourceManagerTestContext::default();
         let cache = Cache::new(
             executor.clone(),
-            sources.clone(),
+            sources,
             dependencies.clone(),
             #[cfg(test)]
             test_ctx.sync_load.clone(),
         );
 
         update_manager.start(
-            sources.clone(),
             cache.clone(),
             dependencies.clone(),
             #[cfg(test)]
@@ -502,7 +501,7 @@ pub mod tests {
     use test_log::test as test_log;
     use tracing::trace;
 
-    use crate::resource::source::{ResourceData, ResourceDataResult, ResourceDataSource, ResourceSource, ResourceUpdate};
+    use crate::resource::source::{ResourceData, ResourceDataResult, ResourceSource, ResourceUpdate};
     use crate::resource::watcher::{ResourceHashProvider, ResourceWatcher};
     use crate::resource::{res_key, BoxedResKey, Resource, ResourceLoadError, ResourceLoadResult, ResourceLoaderDefault, ResourceLoaderSourceType, ResourceReadData};
 
@@ -1218,14 +1217,6 @@ pub mod tests {
 
     #[async_trait]
     impl ResourceSource for TestResourceSource {
-        fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-            if let Some((_, hash)) = self.inner.get(id) {
-                Some(ResourceDataSource::new(hash))
-            } else {
-                None
-            }
-        }
-
         async fn load(&self, id: &ResourceId) -> ResourceDataResult {
             if let Some((data, hash)) = self.inner.get(id) {
                 Ok(ResourceData::new(Box::new(smol::io::Cursor::new(data)), hash))

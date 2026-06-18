@@ -2,7 +2,6 @@ use async_trait::async_trait;
 
 use crate::resource::id::ResourceId;
 use crate::resource::source::{ResourceDataResult, ResourceSource, SourceIndex};
-use crate::resource::source::ResourceDataSource;
 use crate::resource::watcher::ResourceWatcher;
 use crate::resource::ResourceLoadError;
 
@@ -34,16 +33,6 @@ impl<S: ResourceSource> FromIterator<S> for ResourceSourceList<S> {
 
 #[async_trait]
 impl<S: ResourceSource> ResourceSource for ResourceSourceList<S> {
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-        for (idx, source) in self.sources.iter().enumerate() {
-            match source.hash(id) {
-                Some(s) => return Some(s.wrap(idx)),
-                None => {},
-            }
-        }
-        None
-    }
-
     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
         for (idx, source) in self.sources.iter().enumerate() {
             match source.load(id).await {

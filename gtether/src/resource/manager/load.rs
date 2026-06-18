@@ -3,7 +3,7 @@ use educe::Educe;
 use futures_core::future::BoxFuture;
 use futures_util::task::AtomicWaker;
 use parking_lot::RwLock;
-use smol::future::FutureExt;
+use smol::prelude::*;
 use std::any::{Any, TypeId};
 use std::fmt::{Display, Formatter};
 use std::pin::Pin;
@@ -271,6 +271,7 @@ pub type ManagerUpdateTask = ManagerTask<()>;
 pub struct ResourceTaskData<T: ?Sized + Send + Sync + 'static> {
     pub value: Box<T>,
     pub dependencies: DependencyGraphLayer,
+    pub source_idx: Option<SourceIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -300,7 +301,6 @@ impl SourceMetadata {
 
 struct UpdateWork<L: ?Sized + ResourceLoader> {
     id: ResourceId,
-    source_idx: SourceIndex,
     loader: Arc<L>,
     load_params: ResourceLoadParams<L>,
     load_fn: Arc<dyn (Fn(
@@ -314,7 +314,6 @@ struct UpdateWork<L: ?Sized + ResourceLoader> {
 impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
     fn new(
         id: ResourceId,
-        source_idx: SourceIndex,
         loader: Arc<L>,
         cache: &Arc<Cache>,
         wakers: Arc<MultiWaker>,
@@ -331,7 +330,6 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
 
         Self {
             id,
-            source_idx,
             loader,
             load_params,
             load_fn,
@@ -429,6 +427,8 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
             }
         };
 
+        let watch_source_idx = task_data.source_idx.clone().unwrap_or(SourceIndex::max());
+
         let resource = {
             let entries = cache.entries_with_group(self.id).await;
             let group_lock = entries.group(self.id).unwrap();
@@ -460,7 +460,7 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
                         strong: resource.clone(),
                     };
                     task_data.dependencies.apply(&mut cache.dependencies.write());
-                    cache.sources.watch_n(&self.id, &self.source_idx);
+                    cache.sources.watch_n(&self.id, &watch_source_idx);
 
                     entry.inner = if !self.wakers.is_empty() {
                         // at least one future is waiting on this, so we can set a strong reference
@@ -511,7 +511,7 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
         };
 
         task_data.dependencies.apply(&mut cache.dependencies.write());
-        cache.sources.watch_n(&self.id, &self.source_idx);
+        cache.sources.watch_n(&self.id, &watch_source_idx);
 
         let (resource_mut, drop_checker) = ResourceMut::from_resource(resource.clone());
         self.loader.update(resource_mut, task_data.value).await;
@@ -590,28 +590,6 @@ impl<T: ?Sized + Send + Sync + 'static> From<ResourceLoadResult<T>> for EntryGet
         }
     }
 }
-
-/*#[derive(Debug, Clone)]
-struct SourceMetadata {
-    hash: String,
-    source_idx: SourceIndex,
-}
-
-#[derive(Debug, Clone)]
-enum CacheEntrySourceMetadata {
-    NoSource,
-    SingleSource(SourceMetadata),
-}
-
-impl CacheEntrySourceMetadata {
-    fn valid_for_update(&self, new_hash: &str, new_source_idx: &SourceIndex) -> bool {
-        match self {
-            Self::NoSource => true,
-            Self::SingleSource(metadata) =>
-                &metadata.hash != new_hash && new_source_idx <= &metadata.source_idx,
-        }
-    }
-}*/
 
 enum CacheEntryTypedInner<L: ?Sized + ResourceLoader> {
     Loading {
@@ -766,7 +744,6 @@ pub trait CacheEntry: Send + Sync + 'static {
     fn start_update(
         &mut self,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: Arc<UpdateLock>,
     ) -> bool;
 }
@@ -775,7 +752,6 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
     fn start_update(
         &mut self,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: Arc<UpdateLock>,
     ) -> bool {
         // Use an empty "Value" as a placeholder
@@ -825,7 +801,6 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
 
         let work = UpdateWork::new(
             self.id,
-            src_idx.clone(),
             self.loader.clone(),
             cache,
             wakers.clone(),
@@ -888,7 +863,6 @@ pub trait CacheSubGroup: Any + Send + Sync + 'static {
     fn start_update(
         &mut self,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: &Arc<UpdateLock>,
         dependent: bool,
     ) -> HashSet<BoxedResKey>;
@@ -898,7 +872,6 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
     fn start_update(
         &mut self,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: &Arc<UpdateLock>,
         dependent: bool,
     ) -> HashSet<BoxedResKey> {
@@ -910,7 +883,7 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
                 update_lock.sync.update.mark_attempt(res_key(entry.id, &*entry.loader));
                 continue
             }
-            if entry.start_update(cache, src_idx, update_lock.clone()) {
+            if entry.start_update(cache, update_lock.clone()) {
                 keys.insert(res_key(entry.id, &*entry.loader));
             } else {
                 remove.insert(k.clone());
@@ -1008,10 +981,8 @@ impl CacheGroup {
 
     pub fn start_update(
         &mut self,
-        id: ResourceId,
         update: ResourceUpdate,
         source_idx: &SourceIndex,
-        sources: &Sources,
         update_lock: &Arc<UpdateLock>,
         cache: &Arc<Cache>,
     ) -> CacheGroupUpdateResult {
@@ -1021,20 +992,10 @@ impl CacheGroup {
                     return CacheGroupUpdateResult::Skipped
                 }
 
-                (hash, source_idx.clone())
+                (Some(hash), source_idx.clone())
             },
             ResourceUpdate::Removed => {
-                let new_source = match sources.find_hash(&id) {
-                    Some(new_source) => new_source,
-                    // Data was removed, but there isn't a backup. Leave existing
-                    // entry alone for now
-                    None => {
-                        warn!(%id, "All valid data sources have been removed for active resource");
-                        return CacheGroupUpdateResult::Skipped
-                    },
-                };
-
-                (new_source.hash, new_source.idx)
+                (None, SourceIndex::max())
             },
             ResourceUpdate::MovedSourceIndex(old_source_idx) => {
                 let result = if self.metadata.source_idx == old_source_idx {
@@ -1047,14 +1008,13 @@ impl CacheGroup {
             },
         };
 
-        self.metadata.hash = Some(hash);
+        self.metadata.hash = hash;
         self.metadata.source_idx = source_idx;
 
         let mut keys = HashSet::default();
         for sub_group in self.sub_groups.values_mut() {
             keys.extend(sub_group.start_update(
                 cache,
-                &self.metadata.source_idx,
                 update_lock,
                 false,
             ));
@@ -1071,7 +1031,6 @@ impl CacheGroup {
         if let Some(sub_group) = self.sub_groups.get_mut(&key.loader_type()) {
             let keys = sub_group.start_update(
                 cache,
-                &self.metadata.source_idx,
                 update_lock,
                 true,
             );
@@ -1337,6 +1296,7 @@ impl Cache {
                         Ok(ResourceTaskData {
                             value,
                             dependencies,
+                            source_idx: None,
                         })
                     },
                     Err(e) => Err(e),
@@ -1365,7 +1325,7 @@ impl Cache {
             let sources = sources.clone();
             let loader = loader.clone();
             async move {
-                let data = match loader.source_type() {
+                let (data, source_idx) = match loader.source_type() {
                     ResourceLoaderSourceType::FirstFound => {
                         match sources.find_data(&id).await {
                             Some(Ok(data)) => {
@@ -1387,14 +1347,14 @@ impl Cache {
                                     sources.watch_n(&id, &data.source.idx)
                                 }
 
-                                data.data
+                                (data.data, Some(data.source.idx))
                             },
                             Some(Err(e)) => return Err(e),
                             None => return Err(ResourceLoadError::NotFound(id.clone())),
                         }
                     },
                     ResourceLoaderSourceType::Virtual => {
-                        Box::pin(smol::io::empty())
+                        (Box::pin(smol::io::empty()) as Pin<Box<dyn AsyncRead + Send>>, None)
                     },
                 };
 
@@ -1404,6 +1364,7 @@ impl Cache {
                         Ok(ResourceTaskData {
                             value,
                             dependencies,
+                            source_idx,
                         })
                     },
                     Err(e) => Err(e),

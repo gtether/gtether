@@ -1,6 +1,5 @@
 use crate::resource::manager::dependency::DependencyGraph;
 use crate::resource::manager::load::{Cache, CacheGroupUpdateResult};
-use crate::resource::manager::source::Sources;
 use crate::resource::watcher::{ResourceWatcherReceiver, ResourceWatcherSender, UpdateMsg};
 
 use ahash::HashSet;
@@ -71,7 +70,6 @@ impl UpdateManager {
 
     pub fn start(
         &mut self,
-        sources: Arc<Sources>,
         cache: Arc<Cache>,
         dependencies: Arc<RwLock<DependencyGraph>>,
         #[cfg(test)]
@@ -86,7 +84,6 @@ impl UpdateManager {
                     .spawn(move || UpdateManagerThread::new(
                         receiver,
                         stop_recv,
-                        sources,
                         cache,
                         dependencies,
                         #[cfg(test)]
@@ -127,7 +124,6 @@ impl Drop for UpdateManager {
 struct UpdateManagerThread {
     receiver: ResourceWatcherReceiver,
     stop_recv: sc::Receiver<()>,
-    sources: Arc<Sources>,
     cache: Arc<Cache>,
     dependencies: Arc<RwLock<DependencyGraph>>,
     #[cfg(test)]
@@ -138,7 +134,6 @@ impl UpdateManagerThread {
     fn new(
         receiver: ResourceWatcherReceiver,
         stop_recv: sc::Receiver<()>,
-        sources: Arc<Sources>,
         cache: Arc<Cache>,
         dependencies: Arc<RwLock<DependencyGraph>>,
         #[cfg(test)]
@@ -147,7 +142,6 @@ impl UpdateManagerThread {
         Self {
             receiver,
             stop_recv,
-            sources,
             cache,
             dependencies,
             #[cfg(test)]
@@ -210,10 +204,8 @@ impl UpdateManagerThread {
                     let mut group = group_lock.write().await;
 
                     let result = group.start_update(
-                        id,
                         update,
                         &source_idx,
-                        &self.sources,
                         &update_lock,
                         &self.cache,
                     );

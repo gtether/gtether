@@ -43,13 +43,6 @@
 //!
 //! #[async_trait]
 //! impl ResourceSource for ReflectingSource {
-//!     fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-//!         Some(ResourceDataSource::new(
-//!             // The hash can simply be the ID, since the value won't change for the same ID
-//!             id.to_string().clone()
-//!         ))
-//!     }
-//!
 //!     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
 //!         Ok(ResourceData::new(
 //!             Box::new(Cursor::new(id.to_string().into_bytes())),
@@ -107,13 +100,6 @@
 //!
 //! #[async_trait]
 //! impl<S: ResourceSource> ResourceSource for WrapperSource<S> {
-//!     fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-//!         // Do any custom wrapper logic
-//!         let hash = self.inner.hash(id);
-//!         // Possibly modify result if necessary
-//!         hash
-//!     }
-//!
 //!     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
 //!         // Do any custom wrapper logic
 //!         let result = self.inner.load(id).await;
@@ -177,12 +163,6 @@
 //!
 //! #[async_trait]
 //! impl<S: ResourceSource> ResourceSource for MultiSource<S> {
-//!     fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-//!         let (idx, hash) = self.find_sub_hash(id)?;
-//!         // The inner sub-hash must be wrapped with its sub-sources index
-//!         Some(hash.wrap(idx))
-//!     }
-//!
 //!     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
 //!         let (idx, data) = self.find_sub_data(id)?;
 //!         // The inner sub-data must be wrapped with its sub-sources index
@@ -602,12 +582,6 @@ impl FromIterator<(ResourceId, ResourceUpdate)> for BulkResourceUpdate {
 /// [mod]: super::source
 #[async_trait]
 pub trait ResourceSource: Send + Sync + 'static {
-    /// Given an [id](ResourceId), attempt to retrieve the [hash](super::source#data-hashing)
-    /// associated with it.
-    ///
-    /// If this source doesn't have data associated with the given id, yields `None`.
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource>;
-
     /// Given an [id][rp], attempt to retrieve the [raw data][rd] associated with it.
     ///
     /// [rp]: ResourceId
@@ -636,11 +610,6 @@ pub trait ResourceSource: Send + Sync + 'static {
 
 #[async_trait]
 impl<S: ResourceSource + ?Sized> ResourceSource for Box<S> {
-    #[inline]
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-        (**self).hash(id)
-    }
-
     #[inline]
     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
         (**self).load(id).await

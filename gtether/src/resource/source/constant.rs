@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use crate::resource::id::ResourceId;
-use crate::resource::source::{ResourceData, ResourceDataSource};
+use crate::resource::source::ResourceData;
 use crate::resource::source::{ResourceDataResult, ResourceSource};
 use crate::resource::watcher::ResourceWatcher;
 use crate::resource::ResourceLoadError;
@@ -53,14 +53,6 @@ impl ConstantResourceSource {
 
 #[async_trait]
 impl ResourceSource for ConstantResourceSource {
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-        if let Some((_, hash)) = self.raw.get(id) {
-            Some(ResourceDataSource::new(hash.clone()))
-        } else {
-            None
-        }
-    }
-
     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
         if let Some((data, hash)) = self.raw.get(id) {
             Ok(ResourceData::new(Box::new(*data), hash.clone()))

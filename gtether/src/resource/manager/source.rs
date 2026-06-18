@@ -1,5 +1,5 @@
 use crate::resource::id::ResourceId;
-use crate::resource::source::{ResourceSource, SealedResourceDataResult, SealedResourceDataSource, SourceIndex};
+use crate::resource::source::{ResourceSource, SealedResourceDataResult, SourceIndex};
 use crate::resource::ResourceLoadError;
 
 pub(in crate::resource) struct Sources {
@@ -22,16 +22,6 @@ impl Sources {
                 source.watcher().unwatch(id);
             }
         }
-    }
-
-    pub fn find_hash(&self, id: &ResourceId) -> Option<SealedResourceDataSource> {
-        for (idx, source) in self.inner.iter().enumerate() {
-            match source.hash(id) {
-                Some(hash) => return Some(hash.seal(idx)),
-                None => {},
-            }
-        }
-        None
     }
 
     pub async fn find_data(&self, id: &ResourceId) -> Option<SealedResourceDataResult> {
