@@ -53,6 +53,7 @@ itertools = { workspace = true }
 nalgebra-glm = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-full = { workspace = true }
+ordermap = { workspace = true }
 ouroboros = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
