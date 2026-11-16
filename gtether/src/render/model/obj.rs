@@ -1,17 +1,17 @@
 use async_trait::async_trait;
-use itertools::{izip, Itertools};
+use itertools::{Itertools, izip};
 use smol::io::BufReader;
 use std::any::TypeId;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use tobj::futures::load_obj_buf;
-use vulkano::pipeline::graphics::vertex_input::Vertex;
 use vulkano::Validated;
+use vulkano::pipeline::graphics::vertex_input::Vertex;
 
 use crate::render::model::{Model, ModelVertex, ModelVertexNormal, ModelVertexNormalColor, ModelVertexNormalTex};
 use crate::render::{EngineDevice, EngineDeviceId};
 use crate::resource::manager::ResourceLoadContext;
-use crate::resource::{ResourceLoadError, ResourceLoader, ResourceReadData};
+use crate::resource::{ResourceLoadDataSet, ResourceLoadError, ResourceLoader};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelObjLoaderKey {
@@ -33,7 +33,7 @@ impl<V: Vertex> ModelObjLoader<V> {
         }
     }
 
-    async fn load_obj_model(data: ResourceReadData) -> Result<tobj::Model, ResourceLoadError> {
+    async fn load_obj_model(data: ResourceLoadDataSet) -> Result<tobj::Model, ResourceLoadError> {
         let mut reader = BufReader::new(data);
 
         let (mut models, mat_result) = load_obj_buf(
@@ -103,7 +103,7 @@ impl ResourceLoader for ModelObjLoader<ModelVertex> {
 
     async fn load(
         &self,
-        data: ResourceReadData,
+        data: ResourceLoadDataSet,
         _ctx: &ResourceLoadContext,
     ) -> Result<Box<Model<ModelVertex>>, ResourceLoadError> {
         let model = Self::load_obj_model(data).await?;
@@ -134,7 +134,7 @@ impl ResourceLoader for ModelObjLoader<ModelVertexNormal> {
 
     async fn load(
         &self,
-        data: ResourceReadData,
+        data: ResourceLoadDataSet,
         _ctx: &ResourceLoadContext,
     ) -> Result<Box<Model<ModelVertexNormal>>, ResourceLoadError> {
         let model = Self::load_obj_model(data).await?;
@@ -170,7 +170,7 @@ impl ResourceLoader for ModelObjLoader<ModelVertexNormalColor> {
 
     async fn load(
         &self,
-        data: ResourceReadData,
+        data: ResourceLoadDataSet,
         _ctx: &ResourceLoadContext,
     ) -> Result<Box<Model<ModelVertexNormalColor>>, ResourceLoadError> {
         let model = Self::load_obj_model(data).await?;
@@ -209,7 +209,7 @@ impl ResourceLoader for ModelObjLoader<ModelVertexNormalTex> {
 
     async fn load(
         &self,
-        data: ResourceReadData,
+        data: ResourceLoadDataSet,
         _ctx: &ResourceLoadContext,
     ) -> Result<Box<Model<ModelVertexNormalTex>>, ResourceLoadError> {
         let model = Self::load_obj_model(data).await?;

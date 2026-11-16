@@ -9,6 +9,7 @@
 
 use async_trait::async_trait;
 use std::sync::Arc;
+use tracing::warn;
 use vulkano::buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage, Subbuffer};
 use vulkano::command_buffer::{AutoCommandBufferBuilder, CommandBufferUsage, CopyBufferToImageInfo, PrimaryAutoCommandBuffer, PrimaryCommandBufferAbstract};
 use vulkano::format::Format;
@@ -16,27 +17,29 @@ use vulkano::image::sampler::{Filter, Sampler, SamplerCreateInfo};
 use vulkano::image::view::ImageView;
 use vulkano::image::{Image, ImageCreateInfo, ImageType, ImageUsage};
 use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter};
+use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::graphics::color_blend::{AttachmentBlend, ColorBlendAttachmentState, ColorBlendState};
 use vulkano::pipeline::graphics::input_assembly::InputAssemblyState;
 use vulkano::pipeline::graphics::multisample::MultisampleState;
 use vulkano::pipeline::graphics::rasterization::{CullMode, RasterizationState};
 use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition};
-use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::layout::PipelineDescriptorSetLayoutCreateInfo;
 use vulkano::pipeline::{Pipeline, PipelineBindPoint, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::render_pass::Subpass;
 use vulkano::sync::GpuFuture;
 use vulkano::{DeviceSize, Validated};
+
 use crate::event::Event;
+use crate::render::descriptor_set::EngineDescriptorSet;
+use crate::render::font::Font;
 use crate::render::font::compositor::FontRenderer;
 use crate::render::font::layout::PositionedChar;
 use crate::render::font::size::FontSizer;
-use crate::render::font::Font;
 use crate::render::image::EngineImageViewSampler;
 use crate::render::pipeline::{EngineGraphicsPipeline, VKGraphicsPipelineSource, ViewportType};
 use crate::render::{EngineDevice, FlatVertex, RenderTarget, Renderer, RendererPostEvent, VulkanoError};
-use crate::render::descriptor_set::EngineDescriptorSet;
-use crate::resource::{Resource, ResourceLoadError, ResourceLoadResult, ResourceMut, SubResourceLoader};
+use crate::resource::manager::ResourceLoadContext;
+use crate::resource::{Resource, ResourceLoadDataSet, ResourceLoadError, ResourceLoader, ResourceLoaderSourceType, ResourceMut};
 
 /// Starting character code (inclusive) of the Unicode Latin chart
 pub const UNICODE_LATIN_START: u32 = 0x20;
@@ -129,6 +132,7 @@ impl FontSheetMap for UnicodeFontSheetMap {
 ///
 /// [f]: crate::render::font::Font
 pub struct FontSheet {
+    font: Arc<Resource<dyn Font>>,
     sheet: Arc<ImageView>,
     mapper: Arc<dyn FontSheetMap>,
     sizer: Arc<dyn FontSizer>,
@@ -141,30 +145,22 @@ impl FontSheet {
     /// instead.
     #[inline]
     pub fn new(
+        font: Arc<Resource<dyn Font>>,
         sheet: Arc<ImageView>,
         mapper: Arc<dyn FontSheetMap>,
         sizer: Arc<dyn FontSizer>,
     ) -> Self {
         Self {
+            font,
             sheet,
             mapper,
             sizer,
         }
     }
 
-    /// Create a [FontSheet] sub-[Resource] from a [Font] [Resource].
-    #[inline]
-    pub fn from_font(
-        font: &Arc<Resource<dyn Font>>,
-        renderer: Arc<Renderer>,
-        px_scale: f32,
-        mapper: Arc<dyn FontSheetMap>,
-    ) -> ResourceLoadResult<FontSheet> {
-        font.attach_sub_resource_blocking(FontSheetLoader {
-            renderer,
-            px_scale,
-            mapper
-        })
+    /// The [Font] used to create this [FontSheet].
+    pub fn font(&self) -> &Arc<Resource<dyn Font>> {
+        &self.font
     }
 
     /// A Vulkan ImageView for the array of glyph images this [FontSheet] represents.
@@ -180,13 +176,35 @@ impl FontSheet {
     pub fn sizer(&self) -> &Arc<dyn FontSizer> { &self.sizer }
 }
 
-struct FontSheetLoader {
+/// [ResourceLoader] for a [FontSheet].
+///
+/// This loader will sub-load a [Font] and define the relevant dependency.
+///
+/// Resource updating will be synced with a provided [Renderer], so that updates only occur between
+/// render passes.
+pub struct FontSheetLoader<L> {
+    font_loader: L,
     renderer: Arc<Renderer>,
     px_scale: f32,
     mapper: Arc<dyn FontSheetMap>,
 }
 
-impl FontSheetLoader {
+impl<L> FontSheetLoader<L> {
+    /// Create a new [FontSheetLoader].
+    pub fn new(
+        font_loader: L,
+        renderer: Arc<Renderer>,
+        px_scale: f32,
+        mapper: Arc<dyn FontSheetMap>,
+    ) -> Self {
+        Self {
+            font_loader,
+            renderer,
+            px_scale,
+            mapper,
+        }
+    }
+
     // Encapsulated in separate function to hide AutoCommandBufferBuilder from the async context,
     // because for SOME reason it thinks it gets used across an await boundary - wut.
     fn build_upload_buffer(
@@ -212,9 +230,20 @@ impl FontSheetLoader {
 }
 
 #[async_trait]
-impl SubResourceLoader<FontSheet, dyn Font> for FontSheetLoader {
-    async fn load(&self, parent: &dyn Font) -> Result<Box<FontSheet>, ResourceLoadError> {
-        let char_img_data = parent.char_img_data(self.px_scale, self.mapper.as_ref());
+impl<L> ResourceLoader for FontSheetLoader<L>
+where
+    L: ResourceLoader<Output = dyn Font> + Clone,
+{
+    type Output = FontSheet;
+    type Key = L::Key;
+
+    async fn load(&self, _: ResourceLoadDataSet, ctx: &ResourceLoadContext) -> Result<Box<Self::Output>, ResourceLoadError> {
+        let font = ctx.get_with_loader(
+            ctx.key().id(),
+            self.font_loader.clone(),
+        ).await?;
+
+        let char_img_data = font.read().char_img_data(self.px_scale, self.mapper.as_ref());
         let img_size = char_img_data.img_size();
         let img_byte_size = char_img_data.img_byte_size();
         let sizer = char_img_data.sizer();
@@ -273,18 +302,31 @@ impl SubResourceLoader<FontSheet, dyn Font> for FontSheetLoader {
             .map_err(Validated::unwrap).map_err(ResourceLoadError::from_error)?;
 
         Ok(Box::new(FontSheet::new(
+            font,
             image_view,
             self.mapper.clone(),
             sizer,
         )))
     }
 
-    async fn update(&self, resource: ResourceMut<FontSheet>, parent: &dyn Font) -> Result<(), ResourceLoadError> {
-        let new_value = self.load(parent).await?;
-        self.renderer.event_bus().register_once(move |_event: &mut Event<RendererPostEvent>| {
+    async fn update(&self, resource: ResourceMut<Self::Output>, new_value: Box<Self::Output>) {
+        let key = resource.resource().key().to_box();
+        let result = self.renderer.event_bus().register_once(move |_event: &mut Event<RendererPostEvent>| {
             resource.replace(new_value);
-        }).unwrap().await
-            .map_err(ResourceLoadError::from_error)
+        }).unwrap().await;
+        if let Err(_) = result {
+            warn!(?key, "Event bus closed; resource will never update");
+        }
+    }
+
+    #[inline(always)]
+    fn key(&self) -> Self::Key {
+        self.font_loader.key()
+    }
+
+    #[inline(always)]
+    fn source_type(&self) -> ResourceLoaderSourceType {
+        ResourceLoaderSourceType::Virtual
     }
 }
 
@@ -392,7 +434,7 @@ impl FontSheetRenderer {
             ).unwrap(),
         ));
         let update_font_sampler = font_sampler.clone();
-        font_sheet.attach_update_callback_blocking(move |font_sheet| {
+        font_sheet.attach_update_callback_blocking(move |font_sheet: Arc<Resource<FontSheet>>| {
             let update_font_sampler = update_font_sampler.clone();
             async move {
                 update_font_sampler.set_image_view(font_sheet.read().image_view().clone());

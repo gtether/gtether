@@ -1,14 +1,14 @@
 use async_trait::async_trait;
 use bitcode::{Decode, Encode};
 use educe::Educe;
-use gtether::app::driver::MinimalAppDriver;
 use gtether::app::Application;
+use gtether::app::driver::MinimalAppDriver;
 use gtether::event::{Event, EventHandler};
 use gtether::net::gns::{GnsServerDriver, GnsSubsystem};
 use gtether::net::message::MessageHandler;
 use gtether::net::message::{Message, MessageBody};
 use gtether::net::{Connection, Networking, NetworkingDisconnectEvent, NetworkingError};
-use gtether::resource::manager::ResourceManager;
+use gtether::resource::manager::{ResourceManager, ResourceManagerBuildError};
 use gtether::worker::WorkerPool;
 use gtether::{Engine, EngineBuilder, EngineJoinHandle};
 use parking_lot::{Mutex, RwLock};
@@ -19,8 +19,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, info};
 
-use crate::board::controller::BoardController;
 use crate::board::BoardState;
+use crate::board::controller::BoardController;
 use crate::bot::minimax::MinimaxAlgorithm;
 use crate::player::Player;
 use crate::render_util::hsv_to_rgb;
@@ -366,6 +366,15 @@ impl From<NetworkingError> for ServerStartError {
     }
 }
 
+impl From<ResourceManagerBuildError> for ServerStartError {
+    #[inline]
+    fn from(value: ResourceManagerBuildError) -> Self {
+        Self {
+            source: Some(Box::new(value))
+        }
+    }
+}
+
 pub struct ReversiServerManager {
     workers: Arc<WorkerPool<()>>,
     inner: Mutex<Option<EngineJoinHandle<ReversiServer>>>,
@@ -403,7 +412,7 @@ impl ReversiServerManager {
         let app = ReversiServer::new(listen_addr);
         let resources = ResourceManager::builder()
             .worker_config((), workers)
-            .build();
+            .build()?;
         let join_handle = EngineBuilder::new()
             .app(app)
             .app_driver(MinimalAppDriver::new())

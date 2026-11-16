@@ -24,97 +24,49 @@ use ahash::{HashSet, RandomState};
 use async_trait::async_trait;
 use educe::Educe;
 use parking_lot::{MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use smol::io::AsyncRead;
+use smol::prelude::*;
 use std::any::{Any, TypeId};
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::io::IoSliceMut;
+use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
-use tracing::debug;
+use std::task::{Context, Poll, ready};
+use tracing::trace;
 
-use crate::resource::id::ResourceId;
+use crate::resource::id::{ResourceId, ResourceIdChain, ResourceIdIndexedError};
 use crate::resource::manager::ResourceLoadContext;
+use crate::resource::source::{ResourceDataHandle, ResourceMetadata};
 
 pub mod manager;
 pub mod id;
 pub mod source;
 pub mod watcher;
 
-struct SubResourceRef<P: ?Sized + Send + Sync + 'static> {
-    type_id: Option<TypeId>,
-    update_fn: Box<dyn (
-        Fn(Arc<Resource<P>>) -> Box<dyn Future<Output = Result<(), ResourceLoadError>> + Send + 'static>
-    ) + Send + Sync + 'static>,
+/// Trait defining an update callback for [Resource].
+///
+/// This is implemented by `Fn(Arc<Resource<T>>) -> Future<Output=()>`, allowing a closure to be
+/// used if a fully custom type is not required.
+#[async_trait]
+pub trait ResourceUpdateCallback<T: ?Sized + Send + Sync + 'static>: Send + Sync + 'static {
+    async fn execute(&self, resource: Arc<Resource<T>>);
 }
 
-impl<P: ?Sized + Send + Sync + 'static> SubResourceRef<P> {
-    fn from_sub_resource<T: ?Sized + Send + Sync + 'static>(
-        resource: &Arc<Resource<T>>,
-        loader: Arc<dyn SubResourceLoader<T, P>>,
-    ) -> Self {
-        let weak = Arc::downgrade(resource);
-        Self {
-            type_id: Some(TypeId::of::<T>()),
-            update_fn: Box::new(move |parent| Box::new({
-                let async_weak = weak.clone();
-                let async_loader = loader.clone();
-                async move {
-                    if let Some(resource) = async_weak.upgrade() {
-                        // Note: This is a non-async lock, held across await boundaries. Normally
-                        // this would be VERY bad, as it can result in deadlocks. However, this is
-                        // a read lock, which doesn't prevent other reads, and the only time a write
-                        // lock is acquired is when the update lock is held, which it should be
-                        // while in this scope.
-                        let parent_value = parent.read();
-                        let (resource_mut, drop_checker) = ResourceMut::from_resource(resource.clone());
-                        async_loader.update(resource_mut, &parent_value).await?;
-                        match drop_checker.recv().await {
-                            Ok(_) => { debug!("Drop-checker received an unexpected message"); }
-                            Err(_) => { /* sender was dropped, this is expected */ }
-                        }
-                        resource.update_sub_resources().await;
-                    }
-                    Ok(())
-                }
-            }))
-        }
-    }
-
-    fn from_callback<F, Fut>(callback: F) -> Self
-    where
-        F: (Fn(Arc<Resource<P>>) -> Fut) + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let callback = Arc::new(callback);
-        Self {
-            type_id: None,
-            update_fn: Box::new(move |parent| {
-                let callback = callback.clone();
-                Box::new(async move {
-                    callback(parent).await;
-                    Ok(())
-                })
-            })
-        }
-    }
-
-    async fn update(&self, parent: Arc<Resource<P>>) -> Result<(), ResourceLoadError> {
-        Box::into_pin((self.update_fn)(parent)).await
-    }
-}
-
-impl<T: ?Sized + Send + Sync + 'static> Debug for SubResourceRef<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let mut ds = f.debug_struct("SubResource");
-        match &self.type_id {
-            Some(type_id) => ds
-                .field("type", &"SubResource")
-                .field("type_id", &type_id),
-            None => ds.field("type", &"Callback"),
-        }.finish_non_exhaustive()
+#[async_trait]
+impl<T, F, Fut> ResourceUpdateCallback<T> for F
+where
+    T: ?Sized + Send + Sync + 'static,
+    F: (Fn(Arc<Resource<T>>) -> Fut) + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    #[inline]
+    async fn execute(&self, resource: Arc<Resource<T>>) {
+        Box::pin((*self)(resource)).await;
     }
 }
 
@@ -134,12 +86,12 @@ pub type ResourceLock<'a, T> = MappedRwLockReadGuard<'a, T>;
 ///
 /// # Example
 /// ```
-/// use gtether::resource::{ResourceLoadError, ResourceMut, ResourceReadData};
+/// use gtether::resource::{ResourceLoadError, ResourceMut, ResourceLoadData};
 /// use smol::prelude::*;
 ///
 /// # struct Loader {}
 /// # impl Loader {
-/// async fn update(&self, resource: ResourceMut<String>, mut data: ResourceReadData)
+/// async fn update(&self, resource: ResourceMut<String>, mut data: ResourceLoadData)
 ///         -> Result<(), ResourceLoadError> {
 ///     let mut output = String::new();
 ///     data.read_to_string(&mut output).await?;
@@ -151,6 +103,14 @@ pub type ResourceLock<'a, T> = MappedRwLockReadGuard<'a, T>;
 /// # }
 /// ```
 pub type ResourceMutLock<'a, T> = MappedRwLockWriteGuard<'a, T>;
+
+pub(in crate::resource) trait ResourceDropHandler<T: ?Sized + Send + Sync + 'static>: Send + Sync + 'static {
+    fn handle_drop(&self, resource: &Resource<T>);
+}
+
+impl<T: ?Sized + Send + Sync + 'static> ResourceDropHandler<T> for () {
+    fn handle_drop(&self, _: &Resource<T>) {}
+}
 
 /// Handle for an individual resource.
 ///
@@ -166,57 +126,40 @@ pub type ResourceMutLock<'a, T> = MappedRwLockWriteGuard<'a, T>;
 /// If some sort of synchronization is required during a Resource update, that can be achieved via
 /// the user-defined [ResourceLoader][rl] used to load Resources.
 ///
-/// # Sub-resources
-///
-/// Not all resources may be sourced from raw data; some resources may be derived from other
-/// existing resources. In this case, resources can be [attached to another resource][ar] as a
-/// "sub-resource". These sub-resources will be updated when their parent resource is updated,
-/// although they use a slightly different [loader][srl] to do so.
-///
-/// Example of attaching a sub-resource:
-/// ```
-/// # use std::sync::Arc;
-/// #
-/// # use gtether::resource::{Resource, ResourceLoadError, SubResourceLoader};
-/// #
-/// # fn wrapper(resource: Arc<Resource<String>>, sub_loader: impl SubResourceLoader<String, String>) -> Result<(), ResourceLoadError> {
-/// let sub_resource: Arc<Resource<String>> = resource.attach_sub_resource_blocking(sub_loader)?;
-/// # Ok(())
-/// # }
-/// ```
-///
 /// [rm]: manager::ResourceManager
 /// [rl]: ResourceLoader
 /// [srl]: SubResourceLoader
 /// [ar]: Resource::attach_sub_resource
-#[derive(Debug)]
+#[derive(Educe)]
+#[educe(Debug)]
 pub struct Resource<T: ?Sized + Send + Sync + 'static> {
     key: Box<dyn ResKey>,
     value: RwLock<Box<T>>,
-    sub_resources: smol::lock::Mutex<Vec<SubResourceRef<T>>>,
+    #[educe(Debug(ignore))]
+    update_callbacks: smol::lock::Mutex<Vec<Box<dyn ResourceUpdateCallback<T>>>>,
+    #[educe(Debug(ignore))]
+    drop_handler: Box<dyn ResourceDropHandler<T>>,
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
     #[inline]
-    pub(in crate::resource) fn new(key: impl Into<BoxedResKey>, value: Box<T>) -> Self {
+    pub(in crate::resource) fn new(
+        key: impl Into<BoxedResKey>,
+        value: Box<T>,
+        drop_handler: impl ResourceDropHandler<T>,
+    ) -> Self {
         Self {
             key: key.into(),
             value: RwLock::new(value),
-            sub_resources: smol::lock::Mutex::new(Vec::new()),
+            update_callbacks: smol::lock::Mutex::new(Vec::new()),
+            drop_handler: Box::new(drop_handler),
         }
     }
 
-    pub(in crate::resource) async fn update_sub_resources(self: &Arc<Self>) {
-        let sub_resources = self.sub_resources.lock().await;
-        for sub_resource in &*sub_resources {
-            match sub_resource.update(self.clone()).await {
-                Ok(_) => {},
-                Err(error) => debug!(
-                    parent_key = ?self.key,
-                    %error,
-                    "Failed to update sub-resource",
-                ),
-            }
+    pub(in crate::resource) async fn execute_update_callbacks(self: &Arc<Self>) {
+        let update_callbacks = self.update_callbacks.lock().await;
+        for update_callback in &*update_callbacks {
+            update_callback.execute(self.clone()).await;
         }
     }
 
@@ -233,58 +176,31 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
         RwLockReadGuard::map(self.value.read(), |b| b.as_ref())
     }
 
-    /// Create a sub-resource for this resource, which is updated when this resource is updated.
-    ///
-    /// See [sub-resources](Self#sub-resources) for more information.
-    pub async fn attach_sub_resource<S: ?Sized + Send + Sync + 'static>(
-        &self,
-        loader: impl SubResourceLoader<S, T>,
-    ) -> ResourceLoadResult<S> {
-        let sub_value = loader.load(&self.read()).await?;
-        let mut sub_resources = self.sub_resources.lock().await;
-        let sub_key = self.key.with_id(ResourceId::from(format!(
-            "{}/<sub-{}>",
-            self.key.id(),
-            sub_resources.len(),
-        )));
-        let sub_resource = Arc::new(Resource::new(sub_key, sub_value));
-        sub_resources.push(SubResourceRef::from_sub_resource(&sub_resource, Arc::new(loader)));
-        Ok(sub_resource)
-    }
-
-    /// Create a sub-resource for this resource, which is updated when this resource is updated.
-    ///
-    /// Same as [Self::attach_sub_resource()], but blocking.
-    ///
-    /// See [sub-resources](Self#sub-resources) for more information.
-    #[inline]
-    pub fn attach_sub_resource_blocking<S: ?Sized + Send + Sync + 'static>(
-        &self,
-        loader: impl SubResourceLoader<S, T>,
-    ) -> ResourceLoadResult<S> {
-        smol::future::block_on(self.attach_sub_resource(loader))
-    }
-
     /// Attach a callback to this resource, which is executed when this resource is updated.
-    pub async fn attach_update_callback<F, Fut>(&self, callback: F)
+    pub async fn attach_update_callback<C>(&self, callback: C)
     where
-        F: (Fn(Arc<Resource<T>>) -> Fut) + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        C: ResourceUpdateCallback<T>,
     {
-        let mut sub_resources = self.sub_resources.lock().await;
-        sub_resources.push(SubResourceRef::from_callback(callback));
+        let mut update_callbacks = self.update_callbacks.lock().await;
+        update_callbacks.push(Box::new(callback));
     }
 
     /// Attach a callback to this resource, which is executed when this resource is updated.
     ///
     /// Same as [Self::attach_update_callback()], but blocking.
     #[inline]
-    pub fn attach_update_callback_blocking<F, Fut>(&self, callback: F)
+    pub fn attach_update_callback_blocking<C>(&self, callback: C)
     where
-        F: (Fn(Arc<Resource<T>>) -> Fut) + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        C: ResourceUpdateCallback<T>,
     {
         smol::future::block_on(self.attach_update_callback(callback))
+    }
+}
+
+impl<T: ?Sized + Send + Sync + 'static> Drop for Resource<T> {
+    fn drop(&mut self) {
+        trace!(key = ?self.key, "Dropping resource");
+        self.drop_handler.handle_drop(self)
     }
 }
 
@@ -403,6 +319,18 @@ impl From<std::io::Error> for ResourceLoadError {
     }
 }
 
+impl From<ResourceIdIndexedError> for ResourceLoadError {
+    #[inline]
+    fn from(error: ResourceIdIndexedError) -> Self {
+        match error {
+            ResourceIdIndexedError::LowerOutOfBounds(id) |
+            ResourceIdIndexedError::UpperOutOfBounds(id) => {
+                Self::NotFound(id)
+            }
+        }
+    }
+}
+
 impl Display for ResourceLoadError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -411,7 +339,7 @@ impl Display for ResourceLoadError {
             Self::CyclicLoad { parents, key } =>
                 write!(f, "Cyclic load detected: {parents:?} => {key:?}"),
             Self::ReadError(err) =>
-                std::fmt::Display::fmt(&err, f),
+                Display::fmt(&err, f),
         }
     }
 }
@@ -419,9 +347,307 @@ impl Display for ResourceLoadError {
 impl Error for ResourceLoadError {}
 
 pub type ResourceLoadResult<T> = Result<Arc<Resource<T>>, ResourceLoadError>;
+pub type ResourceReadData = Box<dyn AsyncRead + Send>;
 
-/// Raw data type for loading resources from.
-pub type ResourceReadData = Pin<Box<dyn AsyncRead + Send>>;
+#[derive(Educe)]
+#[educe(Debug)]
+enum ResourceLoadDataState {
+    Handle(#[educe(Debug(ignore))] Option<Box<dyn ResourceDataHandle>>),
+    Loading(#[educe(Debug(ignore))] Pin<Box<dyn Future<Output=ResourceReadData> + Send + 'static>>),
+    Loaded(#[educe(Debug(ignore))] Pin<ResourceReadData>),
+}
+
+impl ResourceLoadDataState {
+    fn read_data(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<&mut Pin<ResourceReadData>> {
+        match self {
+            Self::Handle(handle) => {
+                let fut = match handle.take() {
+                    Some(handle) => {
+                        Box::pin(handle.load()) as Pin<Box<dyn Future<Output=ResourceReadData> + Send + 'static>>
+                    },
+                    None => unreachable!("double handle consume"),
+                };
+                *self = Self::Loading(fut);
+            },
+            _ => {},
+        }
+
+        match self {
+            Self::Handle(_) => unreachable!(),
+            Self::Loading(fut) => {
+                let read_data = ready!(fut.as_mut().poll(cx));
+                *self = Self::Loaded(Box::into_pin(read_data));
+            },
+            Self::Loaded(_) => {},
+        }
+
+        match self {
+            Self::Loaded(read_data) => Poll::Ready(read_data),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Individual raw data stream associated with a single resource [source](source::ResourceSource).
+///
+/// See [ResourceLoadDataSet] for more.
+#[derive(Educe)]
+#[educe(Debug)]
+pub struct ResourceLoadData {
+    state: ResourceLoadDataState,
+    source_id: ResourceIdChain,
+}
+
+impl ResourceLoadData {
+    /// ID of the source this data stream came from.
+    #[inline(always)]
+    pub fn source_id(&self) -> &ResourceIdChain {
+        &self.source_id
+    }
+}
+
+impl From<ResourceMetadata> for ResourceLoadData {
+    #[inline]
+    fn from(metadata: ResourceMetadata) -> Self {
+        Self {
+            state: ResourceLoadDataState::Handle(Some(metadata.data_handle)),
+            source_id: metadata.source_id,
+        }
+    }
+}
+
+impl AsyncRead for ResourceLoadData {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let read_data = ready!(self.state.read_data(cx));
+        read_data.as_mut().poll_read(cx, buf)
+    }
+
+    #[inline]
+    fn poll_read_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let read_data = ready!(self.state.read_data(cx));
+        read_data.as_mut().poll_read_vectored(cx, bufs)
+    }
+}
+
+/// Raw data stream/s consumed by [ResourceLoaders](ResourceLoader).
+///
+/// This struct consists of a collection of separate streams, one per
+/// [source](source::ResourceSource) that is contributing to the current resource load. Reading data
+/// from the main struct will aggregate the data from all sub-streams, but the sub-streams can also
+/// be read from independently.
+///
+/// # Examples
+///
+/// Empty data set, e.g. from a [virtual](ResourceLoaderSourceType::Virtual) source:
+/// ```
+/// use gtether::resource::ResourceLoadDataSet;
+/// use smol::prelude::*;
+///
+/// let mut data = ResourceLoadDataSet::default();
+///
+/// let mut out = vec![];
+/// # smol::future::block_on(async {
+/// data.read_to_end(&mut out).await?;
+/// # Ok::<_, std::io::Error>(())
+/// # })?;
+/// assert_eq!(&out, b"");
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// Single data source:
+/// ```
+/// use gtether::resource::ResourceLoadDataSet;
+/// use gtether::resource::source::ResourceMetadata;
+/// use smol::io::Cursor;
+/// use smol::prelude::*;
+///
+/// let mut data = [
+///     ResourceMetadata::new(Cursor::new(b"value"), String::from("h_value")),
+/// ].into_iter().collect::<ResourceLoadDataSet>();
+///
+/// let mut out = vec![];
+/// # smol::future::block_on(async {
+/// data.read_to_end(&mut out).await?;
+/// # Ok::<_, std::io::Error>(())
+/// # })?;
+/// assert_eq!(&out, b"value");
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// Multiple data sources chained together:
+/// ```
+/// use gtether::resource::ResourceLoadDataSet;
+/// use gtether::resource::source::ResourceMetadata;
+/// use smol::io::Cursor;
+/// use smol::prelude::*;
+///
+/// let mut data = [
+///     ResourceMetadata::new(Cursor::new(b"a"), String::from("h_a")),
+///     ResourceMetadata::new(Cursor::new(b"b"), String::from("h_b")),
+///     ResourceMetadata::new(Cursor::new(b"c"), String::from("h_c")),
+/// ].into_iter().collect::<ResourceLoadDataSet>();
+///
+/// let mut out = vec![];
+/// # smol::future::block_on(async {
+/// data.read_to_end(&mut out).await?;
+/// # Ok::<_, std::io::Error>(())
+/// # })?;
+/// assert_eq!(&out, b"abc");
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// Multiple data sources, but reading each one individually:
+/// ```
+/// use gtether::resource::ResourceLoadDataSet;
+/// use gtether::resource::id::{ResourceId, ResourceIdChain};
+/// use gtether::resource::source::ResourceMetadata;
+/// use smol::io::Cursor;
+/// use smol::prelude::*;
+///
+/// let mut data = [
+///     ResourceMetadata::new(Cursor::new(b"a"), String::from("h_a")).wrap(ResourceId::from("source-a")),
+///     ResourceMetadata::new(Cursor::new(b"b"), String::from("h_b")).wrap(ResourceId::from("source-b")),
+///     ResourceMetadata::new(Cursor::new(b"c"), String::from("h_c")).wrap(ResourceId::from("source-c")),
+/// ].into_iter().collect::<ResourceLoadDataSet>();
+///
+/// # smol::future::block_on(async {
+/// let mut out = vec![];
+/// let mut a = data.next().expect("first element should exist");
+/// assert_eq!(a.source_id(), &ResourceIdChain::new("source-a"));
+/// a.read_to_end(&mut out).await?;
+/// assert_eq!(&out, b"a");
+///
+/// let mut out = vec![];
+/// let mut b = data.next().expect("second element should exist");
+/// assert_eq!(b.source_id(), &ResourceIdChain::new("source-b"));
+/// b.read_to_end(&mut out).await?;
+/// assert_eq!(&out, b"b");
+///
+/// let mut out = vec![];
+/// let mut c = data.next().expect("third element should exist");
+/// assert_eq!(c.source_id(), &ResourceIdChain::new("source-c"));
+/// c.read_to_end(&mut out).await?;
+/// assert_eq!(&out, b"c");
+///
+/// assert!(data.next().is_none());
+/// # Ok::<_, std::io::Error>(())
+/// # })?;
+/// # Ok::<_, std::io::Error>(())
+/// ```
+#[derive(Educe)]
+#[educe(Default)]
+pub struct ResourceLoadDataSet {
+    current: Option<Pin<Box<ResourceLoadData>>>,
+    data: VecDeque<ResourceLoadData>,
+}
+
+impl<D: Into<ResourceLoadData>> FromIterator<D> for ResourceLoadDataSet {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item=D>>(iter: T) -> Self {
+        let data = iter.into_iter()
+            .map(Into::into)
+            .collect();
+        Self {
+            current: None,
+            data,
+        }
+    }
+}
+
+impl Iterator for ResourceLoadDataSet {
+    type Item = ResourceLoadData;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.data.pop_front()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.data.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for ResourceLoadDataSet {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.data.pop_back()
+    }
+}
+
+impl ExactSizeIterator for ResourceLoadDataSet {}
+impl FusedIterator for ResourceLoadDataSet {}
+
+impl AsyncRead for ResourceLoadDataSet {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut read_count = 0;
+        while read_count == 0 && !(self.current.is_none() && self.data.is_empty()) {
+            let current = match &mut self.current {
+                Some(current) => current,
+                None => {
+                    let next = self.data.pop_front().unwrap();
+                    self.current.insert(Box::pin(next))
+                }
+            };
+            match ready!(current.as_mut().poll_read(cx, buf)) {
+                Ok(count) => {
+                    read_count = count;
+                    if read_count == 0 {
+                        self.current.take();
+                    }
+                },
+                result => return Poll::Ready(result),
+            }
+        }
+        Poll::Ready(Ok(read_count))
+    }
+
+    #[inline]
+    fn poll_read_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut read_count = 0;
+        while read_count == 0 && !(self.current.is_none() && self.data.is_empty()) {
+            let current = match &mut self.current {
+                Some(current) => current,
+                None => {
+                    let next = self.data.pop_front().unwrap();
+                    self.current.insert(Box::pin(next))
+                }
+            };
+            match ready!(current.as_mut().poll_read_vectored(cx, bufs)) {
+                Ok(count) => {
+                    read_count = count;
+                    if read_count == 0 {
+                        self.current.take();
+                    }
+                },
+                result => return Poll::Ready(result),
+            }
+        }
+        Poll::Ready(Ok(read_count))
+    }
+}
 
 /// The method by which a resource loader expects its source data to be gathered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -460,7 +686,7 @@ pub enum ResourceLoaderSourceType {
 /// Basic String-based resource loader.
 /// ```
 /// use async_trait::async_trait;
-/// use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceReadData};
+/// use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceLoadDataSet};
 /// use gtether::resource::manager::{ResourceLoadContext, ResourceManager};
 /// use smol::prelude::*;
 ///
@@ -473,7 +699,7 @@ pub enum ResourceLoaderSourceType {
 ///
 ///     async fn load(
 ///         &self,
-///         mut data: ResourceReadData,
+///         mut data: ResourceLoadDataSet,
 ///         _ctx: &ResourceLoadContext,
 ///     ) -> Result<Box<String>, ResourceLoadError> {
 ///         let mut output = String::new();
@@ -491,7 +717,7 @@ pub enum ResourceLoaderSourceType {
 /// Resource loader that utilizes `Key` due to having different behavior with different loaders.
 /// ```
 /// use async_trait::async_trait;
-/// use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceReadData};
+/// use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceLoadDataSet};
 /// use gtether::resource::manager::{ResourceLoadContext, ResourceManager};
 /// use smol::prelude::*;
 ///
@@ -512,7 +738,7 @@ pub enum ResourceLoaderSourceType {
 ///
 ///     async fn load(
 ///         &self,
-///         mut data: ResourceReadData,
+///         mut data: ResourceLoadDataSet,
 ///         _ctx: &ResourceLoadContext,
 ///     ) -> Result<Box<String>, ResourceLoadError> {
 ///         let mut output = String::new();
@@ -543,7 +769,7 @@ pub trait ResourceLoader: Send + Sync + 'static {
     /// [rd]: ResourceReadData
     async fn load(
         &self,
-        data: ResourceReadData,
+        data: ResourceLoadDataSet,
         ctx: &ResourceLoadContext,
     ) -> Result<Box<Self::Output>, ResourceLoadError>;
 
@@ -594,7 +820,7 @@ impl ResourceLoader for IdentityLoader {
     #[inline]
     async fn load(
         &self,
-        _data: ResourceReadData,
+        _data: ResourceLoadDataSet,
         ctx: &ResourceLoadContext,
     ) -> Result<Box<Self::Output>, ResourceLoadError> {
         Ok(Box::new(ctx.key().id()))
@@ -620,7 +846,7 @@ impl<T: ?Sized + Send + Sync + 'static> ResourceLoader for ErrorLoader<T> {
     #[inline]
     async fn load(
         &self,
-        _data: ResourceReadData,
+        _data: ResourceLoadDataSet,
         _ctx: &ResourceLoadContext,
     ) -> Result<Box<Self::Output>, ResourceLoadError> {
         Err(ResourceLoadError::from("ErrorLoader"))
@@ -628,61 +854,6 @@ impl<T: ?Sized + Send + Sync + 'static> ResourceLoader for ErrorLoader<T> {
 
     #[inline(always)]
     fn key(&self) -> Self::Key { () }
-}
-
-/// User-defined interface for loading [Resources][res] from parent [Resources][res].
-///
-/// SubResourceLoaders are very similar to [ResourceLoaders][rl], but are designed to load/update
-/// [Resources][res] from other [Resources][res], creating parent/child like relationships.
-/// SubResourceLoaders are given to [Resources][res] via [attach_sub_resource()][asr], which will
-/// create and return the sub-resource.
-///
-/// Like normal [ResourceLoaders][rl], [attach_sub_resource()][asr] takes sole ownership of the
-/// SubResourceLoader, and both [SubResourceLoader::load()] and [SubResourceLoader::update()] may
-/// be called multiple times, so they should be idempotent.
-///
-/// See also [Resource#sub-resources].
-///
-/// # Examples
-/// ```
-/// use std::sync::Arc;
-/// use async_trait::async_trait;
-///
-/// use gtether::resource::{Resource, ResourceLoadError, SubResourceLoader};
-///
-/// #[derive(Default)]
-/// struct SubStringLoader {}
-///
-/// #[async_trait]
-/// impl SubResourceLoader<String, String> for SubStringLoader {
-///     async fn load(&self, parent: &String) -> Result<Box<String>, ResourceLoadError> {
-///         Ok(Box::new(parent.clone() + "-<substring>"))
-///     }
-/// }
-///
-/// fn make_substring(parent: &Arc<Resource<String>>) -> Arc<Resource<String>> {
-///     parent.attach_sub_resource_blocking(SubStringLoader::default()).unwrap()
-/// }
-/// ```
-///
-/// [res]: Resource
-/// [rl]: ResourceLoader
-/// [asr]: Resource::attach_sub_resource
-// TODO: deprecate and remove this
-#[async_trait]
-pub trait SubResourceLoader<T, P>: Send + Sync + 'static
-where
-    T: ?Sized + Send + Sync + 'static,
-    P: ?Sized + Send + Sync + 'static,
-{
-    async fn load(&self, parent: &P) -> Result<Box<T>, ResourceLoadError>;
-
-    async fn update(&self, resource: ResourceMut<T>, parent: &P)
-        -> Result<(), ResourceLoadError>
-    {
-        resource.replace(self.load(parent).await?);
-        Ok(())
-    }
 }
 
 impl ResourceDefaultLoader for ResourceId {
@@ -739,7 +910,7 @@ impl ResourceLoader for MaybeIdentityLoader {
     #[inline]
     async fn load(
         &self,
-        _data: ResourceReadData,
+        _data: ResourceLoadDataSet,
         ctx: &ResourceLoadContext,
     ) -> Result<Box<Self::Output>, ResourceLoadError> {
         Ok(Box::new(Some(ctx.key().id())))
@@ -760,13 +931,30 @@ impl ResourceLoaderDefault for MaybeIdentityLoader {
     }
 }
 
+/// Type-erased fully qualified [Resource] key.
+///
+/// In contrast to a [ResourceId], this key also identifies the [ResourceLoader] used to load the
+/// resource.
 pub trait ResKey: Any + Debug + Send + Sync + 'static {
+    /// Resource's [ID](ResourceId).
     fn id(&self) -> ResourceId;
+
+    /// The type information of the [ResourceLoader] used to the load the resource.
     fn loader_type(&self) -> TypeId;
+
+    /// A cached hash of the key.
+    ///
+    /// In `dyn ResKey` form, the key is type-erased, so this can be used to still provide a [Hash]
+    /// implementation.
     fn key_hash(&self) -> u64;
+
+    /// Equality comparison for two `dyn ResKey` items.
+    ///
+    /// This allows [PartialEq] to be implemented for `dyn ResKey`.
     fn eq_dyn(&self, other: &dyn ResKey) -> bool;
+
+    /// Create a boxed form of `dyn ResKey`.
     fn to_box(&self) -> Box<dyn ResKey>;
-    fn with_id(&self, id: ResourceId) -> Box<dyn ResKey>;
 }
 
 impl PartialEq for dyn ResKey {
@@ -801,6 +989,10 @@ impl Clone for Box<dyn ResKey> {
 }
 
 impl dyn ResKey {
+    /// Attempt to typecast the `dyn ResKey`'s loader key.
+    ///
+    /// If the underlying value matches the requested type, yields it typecasted. Otherwise, yields
+    /// `None`.
     #[inline]
     pub fn try_key<L>(&self) -> Option<&L::Key>
     where
@@ -873,15 +1065,6 @@ impl<L: ?Sized + ResourceLoader> ResKey for ResKeyTyped<L> {
     fn to_box(&self) -> Box<dyn ResKey> {
         Box::new(self.clone())
     }
-
-    #[inline]
-    fn with_id(&self, id: ResourceId) -> Box<dyn ResKey> {
-        Box::new(Self {
-            id,
-            key: self.key.clone(),
-            key_hash: self.key_hash,
-        })
-    }
 }
 
 pub type BoxedResKey = Box<dyn ResKey>;
@@ -914,6 +1097,7 @@ impl From<&BoxedResKey> for BoxedResKey {
     }
 }
 
+/// Create a [ResKey] from a [ResourceId] and a [ResourceLoader] reference.
 pub fn res_key<L>(id: impl Into<ResourceId>, loader: &L) -> BoxedResKey
 where
     L: ?Sized + ResourceLoader,
@@ -939,115 +1123,29 @@ mod tests {
     use macro_rules_attribute::apply;
     use rstest::rstest;
     use smol_macros::test as smol_test;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use test_log::test as test_log;
 
-    #[derive(Clone, Debug)]
-    enum SubStringLoaderError {
-        NoSuffix,
-        NoUpdate,
-    }
-
-    impl Display for SubStringLoaderError {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            match self {
-                SubStringLoaderError::NoSuffix => f.write_str("No suffix specified"),
-                SubStringLoaderError::NoUpdate => f.write_str("Updates are not allowed"),
-            }
-        }
-    }
-
-    impl Error for SubStringLoaderError {}
-
-    struct SubStringLoader {
-        suffix: Option<String>,
-        no_update: bool,
-    }
-
-    impl SubStringLoader {
-        fn new(suffix: impl Into<String>) -> Self {
-            Self { suffix: Some(suffix.into()), no_update: false }
-        }
-
-        fn err() -> Self {
-            Self { suffix: None, no_update: true }
-        }
-
-        fn no_update(suffix: impl Into<String>) -> Self {
-            Self { suffix: Some(suffix.into()), no_update: true }
-        }
-    }
-
-    #[async_trait]
-    impl SubResourceLoader<String, String> for SubStringLoader {
-        async fn load(&self, parent: &String) -> Result<Box<String>, ResourceLoadError> {
-            match &self.suffix {
-                Some(suffix) => Ok(Box::new(parent.clone() + "-" + &suffix)),
-                None => Err(ResourceLoadError::from_error(SubStringLoaderError::NoSuffix)),
-            }
-        }
-
-        async fn update(&self, resource: ResourceMut<String>, parent: &String) -> Result<(), ResourceLoadError> {
-            if self.no_update {
-                Err(ResourceLoadError::from_error(SubStringLoaderError::NoUpdate))
-            } else {
-                resource.replace(self.load(parent).await?);
-                Ok(())
-            }
-        }
-    }
-
     #[rstest]
-    #[case::err(SubStringLoader::err(), None)]
-    #[case::ok(SubStringLoader::new("subvalue"), Some("subvalue"))]
     #[test_attr(test_log(apply(smol_test)))]
-    async fn test_sub_resource(
+    async fn test_update_callback(
         test_resource_ctx: TestResourceContext<1>,
-        #[case] sub_loader: SubStringLoader,
-        #[case] expected_sub_value: Option<&str>,
     ) {
         test_resource_ctx.data_maps[0].lock().insert("key", b"value", "h_value");
 
         let resource = test_resource_ctx.manager.get_with_loader("key", TestResLoader::new("key")).await
             .expect("Resource should load");
 
-        let result = resource.attach_sub_resource(sub_loader).await;
+        let updated = Arc::new(AtomicBool::new(false));
+        let updated_cb = updated.clone();
 
-        match expected_sub_value {
-            Some(expected_value) => {
-                let sub_resource = result.expect("Sub-resource should load");
-                assert_eq!(*sub_resource.read(), format!("value-{expected_value}"));
-            },
-            None => {
-                result.expect_err("Sub-resource should fail to load");
+        resource.attach_update_callback(move |_| {
+            let updated_cb = updated_cb.clone();
+            async move {
+                updated_cb.store(true, Ordering::Relaxed);
             }
-        }
-    }
-
-    #[rstest]
-    #[case::err([SubStringLoader::no_update("subvalue")], ["value-subvalue"])]
-    #[case::ok([SubStringLoader::new("subvalue")], ["new_value-subvalue"])]
-    #[case::mixed(
-        [SubStringLoader::no_update("subvalue1"), SubStringLoader::new("subvalue2")],
-        ["value-subvalue1", "new_value-subvalue2"],
-    )]
-    #[test_attr(test_log(apply(smol_test)))]
-    async fn test_sub_resource_update(
-        test_resource_ctx: TestResourceContext<1>,
-        #[case] sub_loaders: impl IntoIterator<Item=SubStringLoader>,
-        #[case] expected_sub_values: impl IntoIterator<Item=&str>,
-    ) {
-        test_resource_ctx.data_maps[0].lock().insert("key", b"value", "h_value");
-
-        let resource = test_resource_ctx.manager.get_with_loader("key", TestResLoader::new("key")).await
-            .expect("Resource should load");
-
-        let mut sub_resources = Vec::new();
-        for sub_loader in sub_loaders {
-            let sub_resource = resource.attach_sub_resource(sub_loader).await
-                .expect("Sub-resource should load");
-            sub_resources.push(sub_resource);
-        }
+        }).await;
 
         let key = res_key("key", &TestResLoader::new("key"));
         test_resource_ctx.data_maps[0].lock().insert("key", b"new_value", "h_new_value");
@@ -1056,35 +1154,6 @@ mod tests {
             Duration::from_millis(200),
         ).await;
 
-        let expected_sub_values = expected_sub_values.into_iter().collect::<Vec<_>>();
-        assert_eq!(expected_sub_values.len(), sub_resources.len());
-        for (idx, expected_sub_value) in expected_sub_values.into_iter().enumerate() {
-            assert_eq!(&*sub_resources[idx].read(), expected_sub_value);
-        }
-    }
-
-    #[rstest]
-    #[test_attr(test_log(apply(smol_test)))]
-    async fn test_chained_sub_resource(
-        test_resource_ctx: TestResourceContext<1>,
-    ) {
-        test_resource_ctx.data_maps[0].lock().insert("key", b"value", "h_value");
-
-        let resource = test_resource_ctx.manager.get_with_loader("key", TestResLoader::new("key")).await
-            .expect("Resource should load");
-
-        let sub_resource = resource.attach_sub_resource(SubStringLoader::new("subvalue")).await
-            .expect("Sub-resource should load");
-        let sub_sub_resource = sub_resource.attach_sub_resource(SubStringLoader::new("subsubvalue")).await
-            .expect("Sub-sub-resource should load");
-        assert_eq!(&*sub_sub_resource.read(), "value-subvalue-subsubvalue");
-
-        let key = res_key("key", &TestResLoader::new("key"));
-        test_resource_ctx.data_maps[0].lock().insert("key", b"new_value", "h_new_value");
-        timeout(
-            test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, 1),
-            Duration::from_millis(200)
-        ).await;
-        assert_eq!(&*sub_sub_resource.read(), "new_value-subvalue-subsubvalue");
+        assert_eq!(updated.load(Ordering::Relaxed), true);
     }
 }

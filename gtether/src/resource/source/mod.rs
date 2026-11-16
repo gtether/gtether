@@ -7,9 +7,8 @@
 //! data source updating itself - the [source][rs] can notify upstream of said changes.
 //!
 //! [ResourceSources][rs] can be layered, with one source containing many others. In order to
-//! facilitate this, sources use [SourceIndices][si] to represent what source any given
-//! [raw data][rd] came from. [SourceIndices][si] are nested indices, that are largely controlled
-//! by [sources][rs] themselves. See the documentation for [SourceIndex][si] for more.
+//! facilitate this, sources use chained [IDs](ResourceIdChain) to represent what source any given
+//! [raw data](ResourceReadData) came from.
 //!
 //! This module contains several pre-defined sources to use, covering cases such as sourcing from
 //! static application data, or utility layers such as combining multiple sub-sources under one
@@ -17,42 +16,49 @@
 //!
 //! # Implementing a custom source
 //!
-//! All custom sources need to implement the async [ResourceSource::load()] method, which accepts
-//! an [id][rp] and outputs a result possibly containing [raw data][rd] in the form of
-//! [ResourceData]. [ResourceData] implements `From<Box<dyn AsyncRead>>`, so an
-//! implementation only needs to get a `Box<dyn AsyncRead>`, and then use `.into()`.
+//! All custom sources need to implement the async [ResourceSource::find_data()] method, which
+//! yields [ResourceMetadata] about any raw data the source can provide. This method is not expected
+//! to yield the raw data directly, but it will return a [handle](ResourceDataHandle) that can be
+//! used to retrieve the raw data after the metadata has been inspected.
 //!
 //! If a given source does not have data for a given [id][rp], it is expected to output an `Err`
 //! wrapping [ResourceLoadError::NotFound].
 //!
-//! All resource sources should also maintain a [ResourceWatcher], and provide a reference to said
-//! watcher. This is used to keep track of what resources are currently requested from the source.
-//! See the [`watcher`](crate::resource::watcher) module for more.
+//! Resource sources are also expected to keep a reference to a [ResourceWatcher], which they will
+//! use to notify about any changes to the raw data they own.
 //!
 //! An example of a bare minimum source that simply yields the given id as raw bytes:
 //! ```
 //! use async_trait::async_trait;
-//! use gtether::resource::id::ResourceId;
-//! use gtether::resource::source::{ResourceData, ResourceDataResult , ResourceDataSource, ResourceSource};
+//! use gtether::resource::ResourceLoaderSourceType;
+//! use gtether::resource::id::{ResourceId, ResourceIdSelectSlice};
+//! use gtether::resource::source::{ResourceMetadata, ResourceMetadataResult, ResourceSource};
 //! use gtether::resource::watcher::ResourceWatcher;
+//! use parking_lot::Mutex;
 //! use smol::io::Cursor;
+//! use std::sync::Arc;
 //!
-//! struct ReflectingSource {
-//!     watcher: ResourceWatcher,
-//! }
+//! struct ReflectingSource {}
 //!
 //! #[async_trait]
 //! impl ResourceSource for ReflectingSource {
-//!     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-//!         Ok(ResourceData::new(
+//!     async fn find_data(
+//!         &self,
+//!         id: ResourceId,
+//!         _src_type: ResourceLoaderSourceType,
+//!         _src_select: ResourceIdSelectSlice<'_>,
+//!     ) -> ResourceMetadataResult {
+//!         Ok(vec![ResourceMetadata::new(
 //!             Box::new(Cursor::new(id.to_string().into_bytes())),
 //!             // The hash can simply be the ID, since the value won't change for the same ID
 //!             id.to_string().clone(),
-//!         ))
+//!         )])
 //!     }
 //!
-//!     fn watcher(&self) -> &ResourceWatcher {
-//!         &self.watcher
+//!     fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
+//!         // There is no actual raw data, so we can ignore the watcher
+//!         // Normally, even in a source that contains constant data, you would want to notify any
+//!         // old watcher that data has been removed and any new watcher that data has been added.
 //!     }
 //! }
 //! ```
@@ -67,122 +73,113 @@
 //! # Implementing a middleware source
 //!
 //! Sometimes it may be useful to implement a middleware source, e.g. when extending the behavior of
-//! another source. In this case, some extra logic may need to be implemented, such as maintaining
-//! the child watchers for the middleware's watcher. Note that all methods should be passed to
-//! sub-sources, including [ResourceSource::sub_load()], even if it's not directly used by the
-//! wrapping source. This ensures any sub-sources can make use of [ResourceSource::sub_load()],
-//! since its default implementation is to defer to [ResourceSource::load()].
+//! another source. In this case, some extra logic may need to be implemented.
 //!
 //! Example wrapping a single sub-source:
 //! ```
 //! use ahash::HashSet;
 //! use async_trait::async_trait;
-//! use gtether::resource::id::ResourceId;
-//! use gtether::resource::source::{ResourceSource, ResourceDataResult, SourceIndex, ResourceDataSource};
+//! use gtether::resource::ResourceLoaderSourceType;
+//! use gtether::resource::id::{ResourceId, ResourceIdSelectSlice};
+//! use gtether::resource::source::{ResourceSource, ResourceMetadataResult};
 //! use gtether::resource::watcher::ResourceWatcher;
+//! use std::sync::Arc;
 //!
 //! struct WrapperSource<S: ResourceSource> {
-//!     watcher: ResourceWatcher,
 //!     inner: S,
-//! }
-//!
-//! impl<S: ResourceSource> WrapperSource<S> {
-//!     fn new(source: S) -> Self {
-//!         let watcher = ResourceWatcher::new(());
-//!         // The wrapped source's watcher needs to be added to this source's watcher
-//!         watcher.push_child(source.watcher());
-//!         Self {
-//!             watcher,
-//!             inner: source,
-//!         }
-//!     }
 //! }
 //!
 //! #[async_trait]
 //! impl<S: ResourceSource> ResourceSource for WrapperSource<S> {
-//!     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
+//!     async fn find_data(
+//!         &self,
+//!         id: ResourceId,
+//!         src_type: ResourceLoaderSourceType,
+//!         src_select: ResourceIdSelectSlice<'_>,
+//!     ) -> ResourceMetadataResult {
 //!         // Do any custom wrapper logic
-//!         let result = self.inner.load(id).await;
+//!         let result = self.inner.find_data(id, src_type, src_select).await;
 //!         // Possibly modify result if necessary
 //!         result
 //!     }
 //!
-//!     async fn sub_load(&self, id: &ResourceId, sub_idx: &SourceIndex) -> ResourceDataResult {
-//!         // Do any custom wrapper logic
-//!         let result = self.inner.sub_load(id, sub_idx).await;
-//!         // Possibly modify result if necessary
-//!         result
-//!     }
-//!
-//!     fn watcher(&self) -> &ResourceWatcher {
-//!         &self.watcher
+//!     fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
+//!         self.inner.set_watcher(watcher);
 //!     }
 //! }
 //! ```
 //!
-//! If wrapping multiple other sources, [SourceIndex][si] sub-indices may be necessary, in order to
-//! distinguish between nested sources. It is also necessary to implement
-//! [ResourceSource::sub_load()], which is used for loading raw data from a particular sub-source.
+//! If wrapping multiple other sources, it is necessary to maintain [source IDs](self#source-ids)
+//! for each sub-source, in order to distinguish between nested sources. Any metadata results need
+//! to be wrapped with the relevant source ID.
 //!
-//! Example using sub-indices with multiple sub-sources:
+//! Example using source IDs with multiple sub-sources (this example uses
+//! [OrderMap](ordermap::OrderMap) to keep track of source IDs):
 //! ```
-//! use ahash::HashSet;
 //! use async_trait::async_trait;
-//! use gtether::resource::id::ResourceId;
-//! use gtether::resource::ResourceLoadError;
-//! use gtether::resource::source::{ResourceSource, ResourceData, ResourceDataResult, SourceIndex, ResourceDataSource};
+//! use gtether::resource::id::{ResourceId, ResourceIdIndexedExt, ResourceIdSelectSlice};
+//! use gtether::resource::{ResourceLoadError, ResourceLoaderSourceType};
+//! use gtether::resource::source::{ResourceMetadata, ResourceMetadataAggregate, ResourceMetadataResult, ResourceSource};
+//! use ordermap::OrderMap;
+//! use std::collections::HashMap;
+//! use std::sync::Arc;
+//!
 //! use gtether::resource::watcher::ResourceWatcher;
 //!
 //! struct MultiSource<S: ResourceSource> {
-//!     watcher: ResourceWatcher,
-//!     sub_sources: Vec<S>,
-//! }
-//!
-//! impl<S: ResourceSource> MultiSource<S> {
-//!     fn new(sub_sources: impl IntoIterator<Item=S>) -> Self {
-//!         let watcher = ResourceWatcher::new(());
-//!         let sub_sources = sub_sources.into_iter().collect::<Vec<_>>();
-//!         for sub_source in &sub_sources {
-//!             // All sub-source watchers need to be added to this source's watcher
-//!             watcher.push_child(sub_source.watcher());
-//!         }
-//!         Self {
-//!             watcher,
-//!             sub_sources,
-//!         }
-//!     }
-//!
-//!     fn find_sub_hash(&self, id: &ResourceId) -> Option<(usize, ResourceDataSource)> {
-//!         unimplemented!("Yield a hash from a particular sub-source, as well as the sub-source's index")
-//!     }
-//!
-//!     fn find_sub_data(&self, id: &ResourceId) -> Result<(usize, ResourceData), ResourceLoadError> {
-//!         unimplemented!("Yield data from a particular sub-source, as well as the sub-source's index")
-//!     }
+//!     sources: OrderMap<ResourceId, S>,
 //! }
 //!
 //! #[async_trait]
 //! impl<S: ResourceSource> ResourceSource for MultiSource<S> {
-//!     async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-//!         let (idx, data) = self.find_sub_data(id)?;
-//!         // The inner sub-data must be wrapped with its sub-sources index
-//!         Ok(data.wrap(idx))
-//!     }
-//!
-//!     async fn sub_load(&self, id: &ResourceId, sub_idx: &SourceIndex) -> ResourceDataResult {
-//!         let source = self.sub_sources.get(sub_idx.idx())
-//!             .ok_or(ResourceLoadError::NotFound(id.clone()))?;
-//!         match sub_idx.sub_idx() {
-//!             Some(sub_idx) => source.sub_load(id, sub_idx).await,
-//!             None => source.load(id).await,
+//!     async fn find_data(
+//!         &self,
+//!         id: ResourceId,
+//!         src_type: ResourceLoaderSourceType,
+//!         src_select: ResourceIdSelectSlice<'_>
+//!     ) -> ResourceMetadataResult {
+//!         let mut output = vec![];
+//!         // .iter_id_select() does the heavy lifting around iterating over a selection of IDs
+//!         for (sub_select, _, src_id, source) in self.sources.iter_id_select(src_select)? {
+//!             match source.find_data(id, src_type, sub_select).await {
+//!                 Ok(metadata) => {
+//!                     let metadata = metadata.into_iter()
+//!                         // IMPORTANT: wrap the metadata with the appropriate sub-ID
+//!                         .map(|m| m.wrap(src_id));
+//!                     // ::aggregate() does the heavy lifting around aggregating metadata
+//!                     match ResourceMetadata::aggregate(output, metadata, src_type) {
+//!                         ResourceMetadataAggregate::Yield(result) => return result,
+//!                         ResourceMetadataAggregate::Continue(aggregate) => {
+//!                             output = aggregate;
+//!                         },
+//!                     }
+//!                 },
+//!                 Err(ResourceLoadError::NotFound(_)) => {},
+//!                 Err(e) => return Err(e),
+//!             }
 //!         }
+//!         Err(ResourceLoadError::NotFound(id))
 //!     }
 //!
-//!     fn watcher(&self) -> &ResourceWatcher {
-//!         &self.watcher
+//!     fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
+//!         // This ensures watcher updates are batched. See .lock_updates() for more
+//!         let _update_lock = watcher.as_ref().map(|w| w.lock_updates());
+//!         for source in self.sources.values() {
+//!             source.set_watcher(watcher.clone());
+//!         }
 //!     }
 //! }
 //! ```
+//! (This example is effectively what the [ResourceSourceList](list::ResourceSourceList) source is)
+//!
+//! Some notes on the above example:
+//!  * [`ResourceIdIndexedExt::iter_id_select()`](super::id::ResourceIdIndexedExt::iter_id_select)
+//!    does a lot of heavy lifting for determining which sub-sources need to be iterated over when
+//!    selecting via [ResourceIdSelectSlice]. See [ResourceIdIndexed](super::id::ResourceIdIndexed)
+//!    for more details, including what data structures implement it or how to implement it yourself.
+//!  * [`ResourceMetadata::aggregate()`] does the heavy lifting around aggregating metadata; in
+//!    particular it determines whether the metadata should be aggregated or yielded, based on the
+//!    [ResourceLoaderSourceType]. See that method for more details.
 //!
 //! # Data Hashing
 //!
@@ -202,376 +199,156 @@
 //! with base64 encoding, unless all of your sources are custom, and you can ensure they use the
 //! same hashing scheme.
 //!
+//! # Source IDs
+//!
+//! Sources are identified using a [ResourceIdChain], which specifies the full generational
+//! relationship of that source. Sources do not inherently know what their ID is, and it is the
+//! responsibility of the containing structure or source to keep track of it.
+//!
+//! For example, given the tree of sources `A -> B -> C`, where `A` contains source `B` and `B`
+//! contains source `C`, `B` keeps track of the ID "C", and `A` keeps track of the ID "B". When `B`
+//! is given metadata by `C`, it wraps that metadata with the ID "C". The same occurs for metadata
+//! `A` receives from `B`. At the very top level, the internal resource management system keeps
+//! track of the top-level ID.
+//!
 //! [rs]: ResourceSource
-//! [rsw]: ResourceSource::watch()
-//! [rsu]: ResourceSource::unwatch()
-//! [rd]: ResourceReadData
 //! [rp]: ResourceId
-//! [si]: SourceIndex
-//! [rw]: ResourceUpdaterTrait
 
-use ahash::HashMap;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use educe::Educe;
 use smol::io::AsyncRead;
-use std::cmp::Ordering;
-use std::fmt::{Debug, Display, Formatter};
+use std::sync::Arc;
 
-use crate::resource::id::ResourceId;
+use crate::resource::id::{ResourceId, ResourceIdChain, ResourceIdSelectSlice};
 use crate::resource::watcher::ResourceWatcher;
-use crate::resource::{ResourceLoadError, ResourceReadData};
+use crate::resource::{ResourceLoadError, ResourceLoaderSourceType, ResourceReadData};
 
 pub mod constant;
 pub mod dynamic;
 pub mod fs;
 pub mod list;
 
-#[derive(Debug, Clone)]
-enum SubIndex {
-    None,
-    Some(Box<SourceIndex>),
-    Min,
-    Max,
-}
-
-/// Multi-layered index type that can be used to represent nested [ResourceSources][rs].
+/// Handle that can load [raw data](ResourceReadData) on demand.
 ///
-/// Comparable index type that can nest sub-indices. SourceIndices that have the same index will
-/// check their sub-indices for further comparison, if they have one. If only one SourceIndex has
-/// a sub-index, the SourceIndex without a sub-index takes priority (is ordered first).
-///
-/// # Examples
-/// ```
-/// use gtether::resource::source::SourceIndex;
-///
-/// let source_index = SourceIndex::new(1);
-/// let source_index: SourceIndex = 2.into();
-/// ```
-///
-/// With sub-indices:
-/// ```
-/// use gtether::resource::source::SourceIndex;
-///
-/// let base_index = SourceIndex::new(0);
-/// let total_index = base_index.with_sub_idx(Some(3));
-///
-/// let other_index = SourceIndex::new(4);
-/// let total_index_2 = total_index.clone().with_sub_idx(Some(other_index));
-/// // Remove the sub-index
-/// let total_index = total_index.with_sub_idx(None::<SourceIndex>);
-/// ```
-///
-/// [rs]: ResourceSource
-#[derive(Clone)]
-pub struct SourceIndex {
-    idx: usize,
-    sub_idx: SubIndex,
+/// This allows e.g. networked resource sources to provide the data stream only after the metadata
+/// has been queried.
+#[async_trait]
+pub trait ResourceDataHandle: Send + Sync + 'static {
+    /// Acquire the [raw data](ResourceReadData) stream.
+    async fn load(self: Box<Self>) -> ResourceReadData;
 }
 
-impl SourceIndex {
-    /// Create a minimum SourceIndex.
+#[async_trait]
+impl<R> ResourceDataHandle for R
+where
+    R: AsyncRead + Unpin + Send + Sync + 'static
+{
     #[inline]
-    pub fn min() -> Self {
-        Self {
-            idx: usize::MIN,
-            sub_idx: SubIndex::Min,
-        }
-    }
-
-    /// Create a maximum SourceIndex.
-    #[inline]
-    pub fn max() -> Self {
-        Self {
-            idx: usize::MAX,
-            sub_idx: SubIndex::Max,
-        }
-    }
-
-    /// Create a new SourceIndex from an usize.
-    ///
-    /// SourceIndex also implements From<usize>.
-    #[inline]
-    pub fn new(idx: usize) -> Self {
-        Self {
-            idx,
-            sub_idx: SubIndex::None,
-        }
-    }
-
-    /// Consume this SourceIndex to create a new one with a given sub-index.
-    ///
-    /// Can erase the sub-index by specifying None.
-    #[inline]
-    pub fn with_sub_idx(mut self, sub_idx: Option<impl Into<SourceIndex>>) -> Self {
-        self.sub_idx = match sub_idx {
-            Some(sub_idx) => SubIndex::Some(Box::new(sub_idx.into())),
-            None => SubIndex::None,
-        };
-        self
-    }
-
-    /// Get the underlying index of this SourceIndex (ignoring sub-indices).
-    #[inline]
-    pub fn idx(&self) -> usize { self.idx }
-
-    /// Get the sub-index of this SourceIndex, if any.
-    #[inline]
-    pub fn sub_idx(&self) -> Option<&SourceIndex> {
-        match &self.sub_idx {
-            SubIndex::Some(sub_idx) => Some(Box::as_ref(sub_idx)),
-            _ => None,
-        }
-    }
-}
-
-impl Display for SourceIndex {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match &self.sub_idx {
-            SubIndex::Some(sub_idx) => {
-                write!(f, "{}:", self.idx)?;
-                Display::fmt(sub_idx, f)
-            },
-            SubIndex::None => write!(f, "{}", self.idx),
-            SubIndex::Min => write!(f, "{}:MIN", self.idx),
-            SubIndex::Max => write!(f, "{}:MAX", self.idx),
-        }
-    }
-}
-
-impl Debug for SourceIndex {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SourceIndex(")?;
-        Display::fmt(self, f)?;
-        write!(f, ")")
-    }
-}
-
-impl From<usize> for SourceIndex {
-    #[inline]
-    fn from(value: usize) -> Self {
-        Self::new(value)
-    }
-}
-
-impl FromIterator<usize> for SourceIndex {
-    fn from_iter<T: IntoIterator<Item=usize>>(iter: T) -> Self {
-        // need to collect into a vec first so we can reverse it
-        let mut indices = iter.into_iter().collect::<Vec<_>>().into_iter().rev();
-        let first_idx = indices.next().unwrap();
-        let mut src_idx = Self::new(first_idx);
-        for idx in indices {
-            src_idx = Self::new(idx).with_sub_idx(Some(src_idx));
-        }
-        src_idx
-    }
-}
-
-impl<const N: usize> From<[usize; N]> for SourceIndex {
-    #[inline]
-    fn from(value: [usize; N]) -> Self {
-        value.into_iter().collect()
-    }
-}
-
-impl PartialEq for SourceIndex {
-    fn eq(&self, other: &Self) -> bool {
-        if self.idx == other.idx {
-            match (&self.sub_idx, &other.sub_idx) {
-                (SubIndex::Some(sub_a), SubIndex::Some(sub_b)) => {
-                    sub_a == sub_b
-                },
-                (SubIndex::Min, SubIndex::Min) => true,
-                (SubIndex::Max, SubIndex::Max) => true,
-                (SubIndex::None, SubIndex::None) => true,
-                _ => false,
-            }
-        } else {
-            false
-        }
-    }
-}
-
-impl Eq for SourceIndex {}
-
-impl Ord for SourceIndex {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.idx.cmp(&other.idx) {
-            Ordering::Equal => {
-                match (&self.sub_idx, &other.sub_idx) {
-                    (SubIndex::Some(sub_a), SubIndex::Some(sub_b)) => {
-                        sub_a.cmp(sub_b)
-                    },
-                    (SubIndex::Min, SubIndex::Min) => Ordering::Equal,
-                    (SubIndex::Max, SubIndex::Max) => Ordering::Equal,
-                    (SubIndex::Min, _) | (_, SubIndex::Max) => Ordering::Less,
-                    (_, SubIndex::Min) | (SubIndex::Max, _) => Ordering::Greater,
-                    (SubIndex::None, SubIndex::None) => Ordering::Equal,
-                    (SubIndex::None, SubIndex::Some(_)) => Ordering::Less,
-                    (SubIndex::Some(_), SubIndex::None) => Ordering::Greater,
-                }
-            },
-            order => order,
-        }
-    }
-}
-
-impl PartialOrd for SourceIndex {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-pub(in crate::resource) struct SealedResourceDataSource {
-    pub hash: String,
-    pub idx: SourceIndex,
-}
-
-pub(in crate::resource) struct SealedResourceData {
-    pub data: ResourceReadData,
-    pub source: SealedResourceDataSource,
-}
-
-/// Pair of string hash and [SourceIndex] that represents a "source" of some data.
-#[derive(Debug, Clone)]
-pub struct ResourceDataSource {
-    hash: String,
-    idx: Option<SourceIndex>,
-}
-
-impl ResourceDataSource {
-    #[inline]
-    pub fn new(hash: String) -> Self {
-        Self {
-            hash,
-            idx: None,
-        }
-    }
-
-    pub(in crate::resource) fn seal(self, idx: usize) -> SealedResourceDataSource {
-        match self.idx {
-            Some(sub_idx) => SealedResourceDataSource {
-                hash: self.hash,
-                idx: SourceIndex::new(idx).with_sub_idx(Some(sub_idx)),
-            },
-            None => SealedResourceDataSource {
-                hash: self.hash,
-                idx: SourceIndex::new(idx),
-            }
-        }
-    }
-
-    /// Wrap this ResourceDataSource with another index.
-    ///
-    /// The resulting ResourceDataSource will use the given index as its top-level index in
-    /// [SourceIndex].
-    #[inline]
-    pub fn wrap(mut self, idx: usize) -> Self {
-        self.idx = Some(match self.idx {
-            Some(sub_idx) => SourceIndex::new(idx).with_sub_idx(Some(sub_idx)),
-            None => SourceIndex::new(idx),
-        });
+    async fn load(self: Box<Self>) -> ResourceReadData {
         self
     }
 }
 
-/// Struct bundling raw resource data and the [SourceIndex] it came from.
-pub struct ResourceData {
-    data: ResourceReadData,
-    source: ResourceDataSource,
+/// Metadata about raw resource data.
+///
+/// This is a lightweight struct that provides an introspective on the resource data, allowing the
+/// loading mechanisms to determine whether they want to continue with the more heavyweight loading
+/// process.
+#[derive(Educe)]
+#[educe(Debug)]
+pub struct ResourceMetadata {
+    #[educe(Debug(ignore))]
+    pub(crate) data_handle: Box<dyn ResourceDataHandle>,
+    pub(crate) hash: String,
+    #[educe(Debug(method(std::fmt::Display::fmt)))]
+    pub(crate) source_id: ResourceIdChain,
 }
 
-impl ResourceData {
-    /// Create ResourceData from raw data.
+impl ResourceMetadata {
+    /// Create ResourceMetadata from raw data.
     ///
     /// It is recommended to use a SHA256 hash of the data as the hash. See
     /// [module-level documentation][mod] for more.
     ///
-    /// [more]: super::source#data-hashing
-    pub fn new(data: Box<dyn AsyncRead + Unpin + Send + 'static>, hash: String) -> Self {
+    /// [mod]: super::source#data-hashing
+    pub fn new(data_handle: impl ResourceDataHandle, hash: String) -> Self {
         Self {
-            data: Box::into_pin(data),
-            source: ResourceDataSource::new(hash),
+            data_handle: Box::new(data_handle),
+            hash,
+            source_id: ResourceIdChain::default(),
         }
     }
 
-    pub(in crate::resource) fn seal(self, idx: usize) -> SealedResourceData {
-        SealedResourceData {
-            data: self.data,
-            source: self.source.seal(idx),
-        }
-    }
-
-    /// Wrap this ResourceData with another index.
+    /// Wrap this ResourceData with another [source ID](super::source#source-ids).
     ///
-    /// The resulting ResourceData will use the given index as its top-level index in [SourceIndex].
+    /// The resulting ResourceData will use the given [source ID](super::source#source-ids) as its
+    /// top-level ID in [ResourceIdChain].
     #[inline]
-    pub fn wrap(mut self, idx: usize) -> Self {
-        self.source = self.source.wrap(idx);
+    pub fn wrap(mut self, src_id: ResourceId) -> Self {
+        self.source_id.push_parent(src_id);
         self
+    }
+
+    /// Acquire the [raw data](ResourceReadData) stream from the internal [handle](ResourceDataHandle).
+    #[inline]
+    pub async fn load(self) -> ResourceReadData {
+        self.data_handle.load().await
+    }
+
+    /// Helper method to aggregate metadata from sub-sources.
+    ///
+    /// Returns a result that determines whether aggregation should continue or immediately yield.
+    pub fn aggregate(
+        mut total_metadata: Vec<ResourceMetadata>,
+        new_metadata: impl IntoIterator<Item=ResourceMetadata>,
+        src_type: ResourceLoaderSourceType,
+    ) -> ResourceMetadataAggregate {
+        total_metadata.extend(new_metadata.into_iter());
+        match src_type {
+            ResourceLoaderSourceType::FirstFound => ResourceMetadataAggregate::Yield(Ok(total_metadata)),
+            ResourceLoaderSourceType::Virtual => ResourceMetadataAggregate::Yield(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot yield data for virtual source type",
+            ).into())),
+        }
     }
 }
 
-pub type ResourceDataResult = Result<ResourceData, ResourceLoadError>;
-pub(in crate::resource) type SealedResourceDataResult = Result<SealedResourceData, ResourceLoadError>;
+pub type ResourceMetadataResult = Result<Vec<ResourceMetadata>, ResourceLoadError>;
+
+/// Whether an aggregation should continue or immediately yield.
+pub enum ResourceMetadataAggregate {
+    /// This result should be immediately yielded.
+    Yield(ResourceMetadataResult),
+
+    /// Aggregation can continue.
+    Continue(Vec<ResourceMetadata>),
+}
 
 /// Update type for [ResourceUpdaters](ResourceUpdaterTrait).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceUpdate {
+    /// A resource was removed, and is no longer available.
+    Removed(String),
+
+    /// A resource was removed multiple times with different hashes.
+    ///
+    /// This kind of update is not usually directly generated, but instead created via merging bulk
+    /// updates.
+    MultiRemoved,
+
     /// A resource was added with the specified [hash](super::source#data-hashing).
+    ///
+    /// This takes priority over any "remove" updates.
     Added(String),
 
-    /// A resource was modified with the specified [hash](super::source#data-hashing).
-    Modified(String),
-
-    /// A resource was removed, and is no longer available.
-    Removed,
-
-    /// A resource moved from the specified [SourceIndex] to the new one specified by
-    /// [BulkResourceUpdate].
-    MovedSourceIndex(SourceIndex),
-}
-
-/// Bulk collection of updates for a single update timestamp.
-///
-/// Can be easily created via `HashMap<ResourceId, ResourceUpdate>::into()`.
-#[derive(Debug, Clone)]
-pub struct BulkResourceUpdate{
-    /// The timestamp of this bulk update.
-    pub timestamp: DateTime<Utc>,
-    /// Map of IDs to updates.
-    pub updates: HashMap<ResourceId, ResourceUpdate>,
-}
-
-impl From<HashMap<ResourceId, ResourceUpdate>> for BulkResourceUpdate {
-    #[inline]
-    fn from(updates: HashMap<ResourceId, ResourceUpdate>) -> Self {
-        Self {
-            timestamp: Utc::now(),
-            updates,
-        }
-    }
-}
-
-impl From<(ResourceId, ResourceUpdate)> for BulkResourceUpdate {
-    #[inline]
-    fn from(value: (ResourceId, ResourceUpdate)) -> Self {
-        let mut updates = HashMap::default();
-        updates.insert(value.0, value.1);
-        Self {
-            timestamp: Utc::now(),
-            updates,
-        }
-    }
-}
-
-impl FromIterator<(ResourceId, ResourceUpdate)> for BulkResourceUpdate {
-    #[inline]
-    fn from_iter<T: IntoIterator<Item=(ResourceId, ResourceUpdate)>>(iter: T) -> Self {
-        Self {
-            timestamp: Utc::now(),
-            updates: iter.into_iter().collect(),
-        }
-    }
+    /// A resource was added multiple times with different hashes.
+    ///
+    /// This takes priority over any "remove" updates.
+    ///
+    /// This kind of update is not usually directly generated, but instead created via merging bulk
+    /// updates.
+    MultiAdded,
 }
 
 /// User-defined source of [raw resource data][rd].
@@ -582,97 +359,37 @@ impl FromIterator<(ResourceId, ResourceUpdate)> for BulkResourceUpdate {
 /// [mod]: super::source
 #[async_trait]
 pub trait ResourceSource: Send + Sync + 'static {
-    /// Given an [id][rp], attempt to retrieve the [raw data][rd] associated with it.
-    ///
-    /// [rp]: ResourceId
-    /// [rd]: ResourceReadData
-    async fn load(&self, id: &ResourceId) -> ResourceDataResult;
+    /// Given an [id](ResourceId), attempt to find [metadata](ResourceMetadata) associated with it.
+    async fn find_data(
+        &self,
+        id: ResourceId,
+        src_type: ResourceLoaderSourceType,
+        src_select: ResourceIdSelectSlice<'_>,
+    ) -> ResourceMetadataResult;
 
-    /// Given an [id][rp] and [sub-idx][si], attempt to retrieve the [raw data][rd] associated with it.
+    /// Set the watcher that should be used by this source.
     ///
-    /// This version is intended to be used when a [source][rs] notifies that it has a data update.
-    /// In that case, this method will be called with the [sub-idx][si] that [source][rs]
-    /// reported with.
-    ///
-    /// Default implementation of this method is to delegate to [Self::load()].
-    ///
-    /// [rp]: ResourceId
-    /// [si]: SourceIndex
-    /// [rd]: ResourceReadData
-    /// [rs]: ResourceSource
-    // TODO: Is this still needed?
-    async fn sub_load(&self, id: &ResourceId, _sub_idx: &SourceIndex) -> ResourceDataResult {
-        self.load(id).await
-    }
-
-    fn watcher(&self) -> &ResourceWatcher;
+    /// If this source contains data that is actively being watched by the new watcher, it should
+    /// immediately notify the new watcher of that data as if it was added. Similarly, if there is
+    /// already a watcher that is being replaced, any data that is actively watched by the old
+    /// watcher should be notified to said old watcher that it is being removed.
+    fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>);
 }
 
 #[async_trait]
 impl<S: ResourceSource + ?Sized> ResourceSource for Box<S> {
-    #[inline]
-    async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-        (**self).load(id).await
+    #[inline(always)]
+    async fn find_data(
+        &self,
+        id: ResourceId,
+        src_type: ResourceLoaderSourceType,
+        src_select: ResourceIdSelectSlice<'_>,
+    ) -> ResourceMetadataResult {
+        (**self).find_data(id, src_type, src_select).await
     }
 
-    #[inline]
-    async fn sub_load(&self, id: &ResourceId, sub_idx: &SourceIndex) -> ResourceDataResult {
-        (**self).sub_load(id, sub_idx).await
-    }
-
-    #[inline]
-    fn watcher(&self) -> &ResourceWatcher {
-        (**self).watcher()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sub_idx_cmp() {
-        assert_eq!(SourceIndex::new(0), SourceIndex::new(0));
-        assert_eq!(SourceIndex::new(42), SourceIndex::new(42));
-        assert_eq!(SourceIndex::new(1).with_sub_idx(Some(2)), SourceIndex::new(1).with_sub_idx(Some(2)));
-
-        assert!(SourceIndex::new(3) < SourceIndex::new(5));
-        assert!(SourceIndex::new(5) > SourceIndex::new(3));
-        assert!(SourceIndex::new(4) < SourceIndex::new(4).with_sub_idx(Some(42)));
-        assert!(SourceIndex::new(4).with_sub_idx(Some(42)) > SourceIndex::new(4));
-    }
-
-    #[test]
-    fn test_sub_idx_cmp_min() {
-        assert_eq!(SourceIndex::min(), SourceIndex::min());
-
-        assert!(SourceIndex::min() < SourceIndex::new(usize::MIN));
-        assert!(SourceIndex::min() < SourceIndex::new(1));
-        assert!(SourceIndex::min() < SourceIndex::new(0).with_sub_idx(Some(0)));
-        assert!(SourceIndex::min() < SourceIndex::new(0).with_sub_idx(Some(SourceIndex::min())));
-        assert!(SourceIndex::min() < SourceIndex::max());
-
-        assert!(SourceIndex::new(usize::MIN) > SourceIndex::min());
-        assert!(SourceIndex::new(1) > SourceIndex::min());
-        assert!(SourceIndex::new(0).with_sub_idx(Some(0)) > SourceIndex::min());
-        assert!(SourceIndex::new(0).with_sub_idx(Some(SourceIndex::min())) > SourceIndex::min());
-        assert!(SourceIndex::max() > SourceIndex::min());
-    }
-
-    #[test]
-    fn test_sub_idx_cmp_max() {
-        assert_eq!(SourceIndex::max(), SourceIndex::max());
-
-        assert!(SourceIndex::max() > SourceIndex::new(usize::MAX));
-        assert!(SourceIndex::max() > SourceIndex::new(1));
-        assert!(SourceIndex::max() > SourceIndex::new(0).with_sub_idx(Some(0)));
-        assert!(SourceIndex::max() > SourceIndex::new(0).with_sub_idx(Some(SourceIndex::max())));
-        assert!(SourceIndex::max() > SourceIndex::min());
-
-        assert!(SourceIndex::new(usize::MAX) < SourceIndex::max());
-        assert!(SourceIndex::new(1) < SourceIndex::max());
-        assert!(SourceIndex::new(0).with_sub_idx(Some(0)) < SourceIndex::max());
-        assert!(SourceIndex::new(0).with_sub_idx(Some(SourceIndex::max())) < SourceIndex::max());
-        assert!(SourceIndex::min() < SourceIndex::max());
+    #[inline(always)]
+    fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
+        (**self).set_watcher(watcher)
     }
 }

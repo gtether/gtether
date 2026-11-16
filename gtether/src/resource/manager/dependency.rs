@@ -7,7 +7,10 @@
 
 use ahash::{HashMap, HashSet};
 use educe::Educe;
+use futures_channel::oneshot;
+use parking_lot::Mutex;
 use std::iter::FusedIterator;
+use std::sync::Arc;
 
 use crate::resource::id::ResourceId;
 use crate::resource::{BoxedResKey, ResKey};
@@ -705,5 +708,124 @@ impl DependencyGraphLayer {
     #[inline]
     pub fn apply(self, graph: &mut DependencyGraph) {
         graph.set_dependencies(&self.key, self.dependencies);
+    }
+}
+
+struct DepCheckSharedSender(Mutex<Option<oneshot::Sender<()>>>);
+
+impl DepCheckSharedSender {
+    fn trigger(&self) {
+        if let Some(sender) = self.0.lock().take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+pub(in crate::resource) struct DependencyCheckSender {
+    senders: Vec<Arc<DepCheckSharedSender>>,
+}
+
+impl DependencyCheckSender {
+    #[inline]
+    pub fn trigger(self) {
+        for sender in self.senders {
+            sender.trigger();
+        }
+    }
+}
+
+pub(in crate::resource) struct DependencyCheckReceiver {
+    receiver: oneshot::Receiver<()>,
+}
+
+impl DependencyCheckReceiver {
+    #[inline]
+    pub async fn check(self) -> bool {
+        match self.receiver.await {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+pub(in crate::resource) struct DependencyCheckBuilder {
+    primary: Arc<DepCheckSharedSender>,
+    secondaries: Mutex<Vec<Arc<DepCheckSharedSender>>>,
+    receiver: oneshot::Receiver<()>,
+    output: oneshot::Sender<(DependencyCheckSender, DependencyCheckReceiver)>,
+    pre_fire: bool,
+}
+
+impl DependencyCheckBuilder {
+    pub fn pre_fired() -> Self {
+        let (mut builder, _) = DependencyCheck::new();
+        builder.pre_fire = true;
+        builder
+    }
+
+    pub fn register(&self, other: &Self) {
+        if self.pre_fire {
+            other.primary.trigger();
+        } else {
+            self.secondaries.lock().push(other.primary.clone());
+        }
+    }
+
+    pub fn build(self) {
+        let sender = DependencyCheckSender {
+            senders: self.secondaries.into_inner(),
+        };
+
+        let receiver = DependencyCheckReceiver {
+            receiver: self.receiver,
+        };
+
+        drop(self.primary);
+
+        let _ = self.output.send((sender, receiver));
+    }
+}
+
+pub(in crate::resource) struct DependencyCheck {
+    input: oneshot::Receiver<(DependencyCheckSender, DependencyCheckReceiver)>,
+}
+
+impl DependencyCheck {
+    pub fn new() -> (DependencyCheckBuilder, DependencyCheck) {
+        let (send, receiver) = oneshot::channel();
+        let primary = Arc::new(DepCheckSharedSender(Mutex::new(Some(send))));
+        let secondaries = Mutex::new(vec![]);
+        let (output, input) = oneshot::channel();
+
+        let builder = DependencyCheckBuilder {
+            primary,
+            secondaries,
+            receiver,
+            output,
+            pre_fire: false,
+        };
+
+        let check = Self {
+            input,
+        };
+
+        (builder, check)
+    }
+
+    #[inline]
+    pub async fn resolve(self) -> (DependencyCheckSender, DependencyCheckReceiver) {
+        self.input.await.unwrap_or_else(|_| {
+            // builder was dropped, create a "noop" send/recv pair instead
+            let sender = DependencyCheckSender {
+                senders: vec![],
+            };
+
+            let (_, receiver) = oneshot::channel();
+            let receiver = DependencyCheckReceiver {
+                receiver,
+            };
+
+            (sender, receiver)
+        })
     }
 }

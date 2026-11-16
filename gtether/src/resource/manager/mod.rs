@@ -37,8 +37,8 @@
 //! ```
 //! # use async_trait::async_trait;
 //! # use smol::future;
-//! # use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceReadData};
-//! # use gtether::resource::manager::{ResourceLoadContext, ResourceManager};
+//! # use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceLoadDataSet};
+//! # use gtether::resource::manager::{ResourceLoadContext, ResourceManager, ResourceManagerBuildError};
 //! # use gtether::worker::WorkerPool;
 //! #
 //! # #[derive(Default)]
@@ -47,28 +47,29 @@
 //! # impl ResourceLoader for MyLoader {
 //! #     type Output = ();
 //! #     type Key = ();
-//! #     async fn load(&self, data: ResourceReadData, ctx: &ResourceLoadContext) -> Result<Box<()>, ResourceLoadError> {
+//! #     async fn load(&self, data: ResourceLoadDataSet, ctx: &ResourceLoadContext) -> Result<Box<()>, ResourceLoadError> {
 //! #         Ok(Box::new(()))
 //! #     }
 //! #     fn key(&self) -> Self::Key { () }
 //! # }
 //! #
 //! # let workers = WorkerPool::single().start();
-//! # let manager = ResourceManager::builder().worker_config((), &workers).build();
+//! # let manager = ResourceManager::builder().worker_config((), &workers).build()?;
 //! #
 //! # future::block_on(async move {
 //! let res_a = manager.get_with_loader("a", MyLoader::default()).await;
 //! let res_b = manager.get_with_loader("b", MyLoader::default()).await;
 //! let res_c = manager.get_with_loader("c", MyLoader::default()).await;
-//! # })
+//! # });
+//! # Ok::<_, ResourceManagerBuildError>(())
 //! ```
 //!
 //! Whereas this loads all three resources concurrently:
 //! ```
 //! # use async_trait::async_trait;
 //! # use smol::future;
-//! # use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceReadData};
-//! # use gtether::resource::manager::{ResourceLoadContext, ResourceManager};
+//! # use gtether::resource::{ResourceLoadError, ResourceLoader, ResourceLoadDataSet};
+//! # use gtether::resource::manager::{ResourceLoadContext, ResourceManager, ResourceManagerBuildError};
 //! # use gtether::worker::WorkerPool;
 //! #
 //! # #[derive(Default)]
@@ -77,14 +78,14 @@
 //! # impl ResourceLoader for MyLoader {
 //! #     type Output = ();
 //! #     type Key = ();
-//! #     async fn load(&self, data: ResourceReadData, ctx: &ResourceLoadContext) -> Result<Box<()>, ResourceLoadError> {
+//! #     async fn load(&self, data: ResourceLoadDataSet, ctx: &ResourceLoadContext) -> Result<Box<()>, ResourceLoadError> {
 //! #         Ok(Box::new(()))
 //! #     }
 //! #     fn key(&self) -> Self::Key { () }
 //! # }
 //! #
 //! # let workers = WorkerPool::single().start();
-//! # let manager = ResourceManager::builder().worker_config((), &workers).build();
+//! # let manager = ResourceManager::builder().worker_config((), &workers).build()?;
 //! #
 //! # future::block_on(async move {
 //! let (res_a, res_b, res_c) = {
@@ -94,7 +95,8 @@
 //!
 //!     (fut_a.await, fut_b.await, fut_c.await)
 //! };
-//! # })
+//! # });
+//! # Ok::<_, ResourceManagerBuildError>(())
 //! ```
 //!
 //! # Examples
@@ -151,7 +153,8 @@ use parking_lot::{RwLock, RwLockReadGuard};
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::resource::id::ResourceId;
+use crate::NonExhaustive;
+use crate::resource::id::{ResourceId, ResourceIdSelection};
 use crate::resource::manager::dependency::DependencyGraph;
 use crate::resource::manager::future::GetOrLoad;
 use crate::resource::manager::load::{Cache, ResourceLoadOperation, ResourceLoadParams};
@@ -159,7 +162,6 @@ use crate::resource::manager::source::Sources;
 use crate::resource::manager::task::ManagerExecutor;
 use crate::resource::manager::update::UpdateManager;
 use crate::resource::source::ResourceSource;
-use crate::resource::watcher::ResourceWatcherConfig;
 use crate::resource::{ResourceDefaultLoader, ResourceLoader};
 use crate::util::priority::HasStaticPriority;
 use crate::worker::WorkerPool;
@@ -182,6 +184,43 @@ pub use load::{
 };
 pub use task::{FallibleManagerTask, ManagerTask};
 
+/// Input configuration options.
+///
+/// This struct is parallel to [LoadConfig], and will resolve to a [LoadConfig] during loading,
+/// with all `None` values replaced by the proper defaults. Note that the defaults may change
+/// depending on other loading context - such as whether it's a top-level load or a sub-load -
+/// which is why this struct is separate from [LoadConfig].
+#[derive(Default, Debug, Clone)]
+pub struct LoadConfigOptions {
+    /// Execution priority for the load task.
+    ///
+    /// Defaults to [LoadPriority::Immediate], or to the parent load priority in a sub-load.
+    pub priority: Option<LoadPriority>,
+
+    /// Source selection filter.
+    ///
+    /// Only sources that fall within this selection will be queried for raw resource data.
+    ///
+    /// Defaults to all sources, narrowed by the parent selection in a sub-load.
+    pub selection: Option<ResourceIdSelection>,
+
+    _ne: NonExhaustive,
+}
+
+/// Configuration used to modify resource loading.
+#[derive(Debug, Clone)]
+pub struct LoadConfig {
+    /// Execution priority for the load task.
+    pub priority: LoadPriority,
+
+    /// Source selection filter.
+    ///
+    /// Only sources that fall within this selection will be queried for raw resource data.
+    pub selection: ResourceIdSelection,
+
+    _ne: NonExhaustive,
+}
+
 /// Centralized management of resource loading and caching.
 ///
 /// See [module-level documentation][mod] for more.
@@ -199,14 +238,20 @@ pub use task::{FallibleManagerTask, ManagerTask};
 /// # Examples
 /// ```
 /// use gtether::resource::manager::ResourceManager;
-/// # use gtether::resource::source::ResourceSource;
+/// # use gtether::resource::manager::ResourceManagerBuildError;
+/// # use gtether::resource::source::constant::ConstantResourceSource;
+/// use gtether::worker::WorkerPool;
+/// #
+/// # let source1 = ConstantResourceSource::builder().build();
+/// # let source2 = ConstantResourceSource::builder().build();
 ///
-/// # fn wrapper(source1: Box<dyn ResourceSource>, source2: Box<dyn ResourceSource>) {
+/// let workers = WorkerPool::single().start();
 /// let manager = ResourceManager::builder()
-///     .source(source1)
-///     .source(source2)
-///     .build();
-/// # }
+///     .worker_config((), &workers)
+///     .source("source-1", source1)
+///     .source("source-2", source2)
+///     .build()?;
+/// # Ok::<_, ResourceManagerBuildError>(())
 /// ```
 ///
 /// [res]: Resource
@@ -251,11 +296,9 @@ impl ResourceManager {
         self.dependencies.read()
     }
 
-    /// Get/load a [Resource] with a default [ResourceLoader] and [LoadPriority].
+    /// Get/load a [Resource] with a default [ResourceLoader] and [LoadConfig].
     ///
     /// Creates and uses the [ResourceLoader] specified by [ResourceDefaultLoader].
-    ///
-    /// Uses [LoadPriority::Immediate].
     ///
     /// See also: [Self#loading]
     #[inline]
@@ -266,7 +309,7 @@ impl ResourceManager {
     where
         T: ?Sized + ResourceDefaultLoader,
     {
-        self.get_with_priority::<T>(id, LoadPriority::immediate())
+        self.get_with_config::<T>(id, LoadConfigOptions::default())
     }
 
     /// Get/load a [Resource] with a default [ResourceLoader].
@@ -275,20 +318,18 @@ impl ResourceManager {
     ///
     /// See also: [Self#loading]
     #[inline]
-    pub fn get_with_priority<T>(
+    pub fn get_with_config<T>(
         &self,
         id: impl Into<ResourceId>,
-        load_priority: LoadPriority,
+        load_config: LoadConfigOptions,
     ) -> ResourceFuture<'static, GetOrLoad<T::Loader>>
     where
         T: ?Sized + ResourceDefaultLoader,
     {
-        self.get_with_loader_priority(id, T::default_loader(), load_priority)
+        self.get_with_loader_config(id, T::default_loader(), load_config)
     }
 
-    /// Get/load a [Resource] with a default [LoadPriority].
-    ///
-    /// Uses [LoadPriority::Immediate].
+    /// Get/load a [Resource] with a default [LoadConfig].
     ///
     /// See also: [Self#loading]
     #[inline]
@@ -300,25 +341,30 @@ impl ResourceManager {
     where
         L: ResourceLoader,
     {
-        self.get_with_loader_priority(id, loader, LoadPriority::immediate())
+        self.get_with_loader_config(id, loader, LoadConfigOptions::default())
     }
 
     /// Get/load a [Resource].
     ///
     /// See also: [Self#loading]
-    pub fn get_with_loader_priority<L>(
+    pub fn get_with_loader_config<L>(
         &self,
         id: impl Into<ResourceId>,
         loader: L,
-        load_priority: LoadPriority,
+        load_config: LoadConfigOptions,
     ) -> ResourceFuture<'static, GetOrLoad<L>>
     where
         L: ResourceLoader,
     {
         let id = id.into();
+        let config = LoadConfig {
+            priority: load_config.priority.unwrap_or_else(LoadPriority::immediate),
+            selection: load_config.selection.unwrap_or_else(ResourceIdSelection::all),
+            _ne: Default::default(),
+        };
         let load_params = ResourceLoadParams {
             loader: Arc::new(loader),
-            priority: load_priority.into(),
+            config,
             parents: HashSet::default(),
             resource_cache: Arc::new(RwLock::new(HashMap::default())),
             operation: ResourceLoadOperation::Load,
@@ -375,12 +421,21 @@ impl<PP: HasStaticPriority + Clone> From<PP> for ResourceManagerWorkerPriorityCo
     }
 }
 
+/// Errors that can occur when building a [ResourceManager].
+#[derive(thiserror::Error, Debug)]
+pub enum ResourceManagerBuildError {
+    #[error("duplicate source ID: {0}")]
+    DuplicateSourceId(ResourceId),
+    #[error("'{0}' is required")]
+    MissingParameter(String),
+}
+
 /// Builder pattern for [ResourceManager].
 ///
 /// Recommended way to create is via [ResourceManager::builder()].
 #[derive(Default)]
 pub struct ResourceManagerBuilder<'a> {
-    sources: Vec<Box<dyn ResourceSource>>,
+    sources: Vec<(ResourceId, Box<dyn ResourceSource>)>,
     executor_builder: Option<Box<dyn (FnOnce() -> Arc<ManagerExecutor>) + 'a>>,
 }
 
@@ -393,8 +448,8 @@ impl<'a> ResourceManagerBuilder<'a> {
     ///
     /// [src]: ResourceSource
     #[inline]
-    pub fn source(mut self, source: impl ResourceSource) -> Self {
-        self.sources.push(Box::new(source));
+    pub fn source(mut self, src_id: impl Into<ResourceId>, source: impl ResourceSource) -> Self {
+        self.sources.push((src_id.into(), Box::new(source)));
         self
     }
 
@@ -429,28 +484,36 @@ impl<'a> ResourceManagerBuilder<'a> {
 
     /// Build the [ResourceManager].
     #[inline]
-    pub fn build(self) -> Arc<ResourceManager> {
+    pub fn build(self) -> Result<Arc<ResourceManager>, ResourceManagerBuildError> {
         let executor_builder = self.executor_builder
-            .expect(".worker_config() is required");
+            .ok_or_else(|| ResourceManagerBuildError::MissingParameter(String::from("worker_config")))?;
         let executor = executor_builder();
-        let mut update_manager = UpdateManager::new();
-        let mut sources = self.sources;
-        for (idx, source) in sources.iter_mut().enumerate() {
-            source.watcher().configure(ResourceWatcherConfig {
-                src_idx: idx.into(),
-                sender: update_manager.watcher_sender().clone(),
-            });
-        }
-        let sources = Arc::new(Sources::new(sources));
         let dependencies = Arc::new(RwLock::new(DependencyGraph::default()));
         #[cfg(test)]
         let test_ctx = tests::ResourceManagerTestContext::default();
+
+        let (sources, update_receiver) = {
+            let mut src_ids = HashSet::default();
+            for (id, _) in &self.sources {
+                if !src_ids.insert(*id) {
+                    return Err(ResourceManagerBuildError::DuplicateSourceId(*id))
+                }
+            }
+
+            let (sources, update_receiver) = Sources::new(self.sources);
+            (Arc::new(sources), update_receiver)
+        };
+
+        let mut update_manager = UpdateManager::new(update_receiver);
+
         let cache = Cache::new(
             executor.clone(),
             sources,
             dependencies.clone(),
             #[cfg(test)]
             test_ctx.sync_load.clone(),
+            #[cfg(test)]
+            test_ctx.sync_drop.clone(),
         );
 
         update_manager.start(
@@ -464,14 +527,14 @@ impl<'a> ResourceManagerBuilder<'a> {
             }),
         );
 
-        Arc::new(ResourceManager {
+        Ok(Arc::new(ResourceManager {
             executor,
             cache,
             dependencies,
             update_manager,
             #[cfg(test)]
             test_ctx,
-        })
+        }))
     }
 }
 
@@ -485,13 +548,15 @@ pub mod tests {
 
     use ahash::HashMap;
     use async_trait::async_trait;
+    use educe::Educe;
     use futures_core::future::BoxFuture;
     use itertools::Itertools;
     use macro_rules_attribute::apply;
+    use ouroboros::self_referencing;
     use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
     use rstest::{fixture, rstest};
-    use smol::prelude::*;
     use smol::Timer;
+    use smol::prelude::*;
     use smol_macros::test as smol_test;
     use std::borrow::Borrow;
     use std::hash::Hash;
@@ -501,9 +566,9 @@ pub mod tests {
     use test_log::test as test_log;
     use tracing::trace;
 
-    use crate::resource::source::{ResourceData, ResourceDataResult, ResourceSource, ResourceUpdate};
-    use crate::resource::watcher::{ResourceHashProvider, ResourceWatcher};
-    use crate::resource::{res_key, BoxedResKey, Resource, ResourceLoadError, ResourceLoadResult, ResourceLoaderDefault, ResourceLoaderSourceType, ResourceReadData};
+    use crate::resource::id::ResourceIdSelectSlice;
+    use crate::resource::source::{ResourceMetadata, ResourceMetadataResult, ResourceSource, ResourceUpdate};
+    use crate::resource::{BoxedResKey, Resource, ResourceLoadDataSet, ResourceLoadError, ResourceLoadResult, ResourceLoaderDefault, ResourceLoaderSourceType, res_key};
 
     pub(in crate::resource) async fn timeout<T>(fut: impl Future<Output = T>, time: Duration) -> T {
         let timeout_fn = async move {
@@ -746,6 +811,7 @@ pub mod tests {
         pub sync_load: Arc<SyncContext<BoxedResKey>>,
         pub sync_update_block: Arc<SyncContext<()>>,
         pub sync_update: Arc<SyncContext<BoxedResKey>>,
+        pub sync_drop: Arc<SyncContext<BoxedResKey>>,
     }
 
     impl Default for ResourceManagerTestContext {
@@ -754,6 +820,7 @@ pub mod tests {
                 sync_load: Arc::new(SyncContext::new("load")),
                 sync_update_block: Arc::new(SyncContext::new("update-block")),
                 sync_update: Arc::new(SyncContext::new("update")),
+                sync_drop: Arc::new(SyncContext::new("drop")),
             }
         }
     }
@@ -764,6 +831,7 @@ pub mod tests {
             self.sync_load.clear();
             self.sync_update_block.clear();
             self.sync_update.clear();
+            self.sync_drop.clear();
         }
     }
 
@@ -777,7 +845,7 @@ pub mod tests {
 
         async fn load(
             &self,
-            mut data: ResourceReadData,
+            mut data: ResourceLoadDataSet,
             _ctx: &ResourceLoadContext,
         ) -> Result<Box<String>, ResourceLoadError> {
             let mut output = String::new();
@@ -810,7 +878,7 @@ pub mod tests {
 
         async fn load(
             &self,
-            data: ResourceReadData,
+            data: ResourceLoadDataSet,
             ctx: &ResourceLoadContext,
         ) -> Result<Box<String>, ResourceLoadError> {
             assert_eq!(ctx.key().id(), self.expected_id);
@@ -853,7 +921,7 @@ pub mod tests {
 
         async fn load(
             &self,
-            _data: ResourceReadData,
+            _data: ResourceLoadDataSet,
             _ctx: &ResourceLoadContext
         ) -> Result<Box<Self::Output>, ResourceLoadError> {
             Ok(Box::new(self.value.clone()))
@@ -899,7 +967,7 @@ pub mod tests {
 
         async fn load(
             &self,
-            mut data: ResourceReadData,
+            mut data: ResourceLoadDataSet,
             ctx: &ResourceLoadContext,
         ) -> Result<Box<TestResRef<L::Output>>, ResourceLoadError> {
             let mut ids = String::new();
@@ -914,6 +982,64 @@ pub mod tests {
             }
 
             Ok(Box::new(TestResRef {
+                resources,
+            }))
+        }
+
+        #[inline]
+        fn key(&self) -> Self::Key {
+            self.loader.key()
+        }
+    }
+
+    #[derive(Educe)]
+    #[educe(Debug, Clone)]
+    pub(in crate::resource) struct TestCachedRef<T: Clone + ?Sized + Send + Sync + 'static> {
+        pub resources: Vec<(T, Arc<Resource<T>>)>,
+    }
+
+    #[derive(Clone)]
+    pub(in crate::resource) struct TestCachedRefLoader<L: ResourceLoader> {
+        loader: L,
+    }
+
+    impl<L: ResourceLoader> TestCachedRefLoader<L> {
+        #[inline]
+        pub fn new(loader: L) -> Self {
+            Self {
+                loader,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl<L> ResourceLoader for TestCachedRefLoader<L>
+    where
+        L: ResourceLoader + Clone,
+        L::Output: Clone,
+    {
+        type Output = TestCachedRef<L::Output>;
+        type Key = L::Key;
+
+        async fn load(
+            &self,
+            mut data: ResourceLoadDataSet,
+            ctx: &ResourceLoadContext,
+        ) -> Result<Box<Self::Output>, ResourceLoadError> {
+            let mut ids = String::new();
+            data.read_to_string(&mut ids).await?;
+
+            let futs = ids.split(':')
+                .map(|id| ctx.get_with_loader(id, self.loader.clone()))
+                .collect::<Vec<_>>();
+            let mut resources = Vec::with_capacity(futs.len());
+            for fut in futs {
+                let resource = fut.await?;
+                let value = resource.read().clone();
+                resources.push((value, resource));
+            }
+
+            Ok(Box::new(TestCachedRef {
                 resources,
             }))
         }
@@ -953,7 +1079,7 @@ pub mod tests {
 
         async fn load(
             &self,
-            _data: ResourceReadData,
+            _data: ResourceLoadDataSet,
             ctx: &ResourceLoadContext,
         ) -> Result<Box<Self::Output>, ResourceLoadError> {
             let futs = self.ids.iter()
@@ -984,8 +1110,10 @@ pub mod tests {
         ( $final:expr ) => { $final };
         ( ():$($rem:tt)* ) => { crate::resource::manager::tests::TestRefLoader::new(ref_loader!($($rem)*)) };
         ( Ref:$($rem:tt)* ) => { crate::resource::manager::tests::TestRefLoader::new(ref_loader!($($rem)*)) };
+        ( CRef:$($rem:tt)* ) => { crate::resource::manager::tests::TestCachedRefLoader::new(ref_loader!($($rem)*)) };
         ( VRef($id:literal):$($rem:tt)* ) => { crate::resource::manager::tests::TestVirtualRefLoader::new($id, ref_loader!($($rem)*)) };
     }
+    use crate::resource::watcher::{ResourceWatcher, ResourceWatcherUpdateLock};
     pub(in crate::resource) use ref_loader;
 
     #[derive(Default, Clone)]
@@ -998,7 +1126,7 @@ pub mod tests {
 
         async fn load(
             &self,
-            mut data: ResourceReadData,
+            mut data: ResourceLoadDataSet,
             ctx: &ResourceLoadContext,
         ) -> Result<Box<Vec<String>>, ResourceLoadError> {
             let mut values_str = String::new();
@@ -1056,30 +1184,37 @@ pub mod tests {
         }
     }
 
+    impl<T: Clone + Send + Sync + 'static, A: PartialEq<T>> PartialEq<TestCachedRef<T>> for ExpectedResourceRef<A> {
+        fn eq(&self, other: &TestCachedRef<T>) -> bool {
+            if other.resources.len() != self.expected_resources.len() {
+                return false
+            }
+            for (idx, (cached, _)) in other.resources.iter().enumerate() {
+                let expected = &self.expected_resources[idx];
+                if expected != cached {
+                    return false
+                }
+            }
+            true
+        }
+    }
+
     #[derive(Default)]
     struct ResourceDataMapRaw {
         data: HashMap<ResourceId, (Vec<u8>, String)>,
         load_counts: HashMap<ResourceId, AtomicUsize>,
-        update_overrides: HashSet<ResourceId>,
-    }
-
-    impl ResourceHashProvider for ResourceDataMapRaw {
-        #[inline]
-        fn hash(&self, id: &ResourceId) -> Option<String> {
-            self.data.get(id).map(|(_, hash)| hash.clone())
-        }
     }
 
     /// Underlying raw data for [TestResourceSource].
     pub struct ResourceDataMap {
         raw: Arc<RwLock<ResourceDataMapRaw>>,
-        watcher: ResourceWatcher,
+        watcher: RwLock<Option<Arc<ResourceWatcher>>>
     }
 
     impl ResourceDataMap {
         fn new() -> Self {
             let raw = Arc::new(RwLock::new(ResourceDataMapRaw::default()));
-            let watcher = ResourceWatcher::new(raw.clone());
+            let watcher = RwLock::new(None);
             Self {
                 raw,
                 watcher,
@@ -1104,12 +1239,10 @@ pub mod tests {
         /// [BulkResourceUpdate](crate::resource::source::BulkResourceUpdate) will be generated with
         /// any changes that were made.
         pub fn lock(&self) -> ResourceDataMapLock<'_> {
-            let raw = self.raw.write();
-            ResourceDataMapLock {
-                raw,
-                watcher: &self.watcher,
-                updates: HashMap::default(),
-            }
+            ResourceDataMapLock::new(
+                self.raw.write(),
+                self.watcher.read(),
+            )
         }
 
         /// Assert that a given [ResourceId] is being watched or not.
@@ -1119,8 +1252,13 @@ pub mod tests {
                 false => "NOT ",
             };
             let id = id.into();
+            let watcher_lock = self.watcher.read();
+            let watched = match watcher_lock.as_ref() {
+                Some(watcher) => watcher.is_watched(id),
+                None => false,
+            };
             assert_eq!(
-                self.watcher.is_watched(&id),
+                watched,
                 should_watch,
                 "Resource '{id}' should {m}be watched by: {:?}", self.watcher,
             );
@@ -1143,13 +1281,32 @@ pub mod tests {
     }
 
     /// Mutable lock on a [ResourceDataMap].
-    pub struct ResourceDataMapLock<'a> {
+    #[self_referencing]
+    struct ResourceDataMapLockInner<'a> {
         raw: RwLockWriteGuard<'a, ResourceDataMapRaw>,
-        watcher: &'a ResourceWatcher,
-        updates: HashMap<ResourceId, ResourceUpdate>,
+        watcher: RwLockReadGuard<'a, Option<Arc<ResourceWatcher>>>,
+        #[borrows(watcher)]
+        #[covariant]
+        #[allow(unused)]
+        update_lock: Option<ResourceWatcherUpdateLock<'this>>,
     }
 
+    pub struct ResourceDataMapLock<'a>(ResourceDataMapLockInner<'a>);
+
     impl<'a> ResourceDataMapLock<'a> {
+        fn new(
+            raw: RwLockWriteGuard<'a, ResourceDataMapRaw>,
+            watcher: RwLockReadGuard<'a, Option<Arc<ResourceWatcher>>>,
+        ) -> Self {
+            Self(ResourceDataMapLockInnerBuilder {
+                raw,
+                watcher,
+                update_lock_builder: |watcher| {
+                    watcher.as_ref().map(|w| w.lock_updates())
+                },
+            }.build())
+        }
+
         /// Insert the given raw data entry.
         pub fn insert(
             &mut self,
@@ -1159,42 +1316,21 @@ pub mod tests {
         ) {
             let id = id.into();
             let hash = hash.into();
-            let update = match self.raw.data.insert(id, (Vec::from(data), hash.clone())).is_some() {
-                true => ResourceUpdate::Modified(hash),
-                false => ResourceUpdate::Added(hash),
-            };
-            self.raw.load_counts.entry(id).or_default();
-            if self.watcher.is_watched(&id) || self.raw.update_overrides.contains(&id) {
-                self.updates.insert(id, update);
-            }
+            self.0.with_mut(|fields| {
+                fields.raw.data.insert(id, (Vec::from(data), hash.clone()));
+                fields.raw.load_counts.entry(id).or_default();
+                fields.watcher.as_ref().map(|w| w.notify_update(id, ResourceUpdate::Added(hash)));
+            });
         }
 
         /// Remove the entry specified by the given `id`, if it exists.
         pub fn remove(&mut self, id: impl Into<ResourceId>) {
             let id = id.into();
-            if self.raw.data.remove(&id).is_some() {
-                if self.watcher.is_watched(&id) || self.raw.update_overrides.contains(&id) {
-                    self.updates.insert(id, ResourceUpdate::Removed);
+            self.0.with_mut(|fields| {
+                if let Some((_, hash)) = fields.raw.data.remove(&id) {
+                    fields.watcher.as_ref().map(|w| w.notify_update(id, ResourceUpdate::Removed(hash)));
                 }
-            }
-        }
-
-        /// Force certain IDs to always trigger updates, even if they are not being watched.
-        pub fn set_trigger_update_override(&mut self, id: impl Into<ResourceId>, enabled: bool) {
-            let id = id.into();
-            if enabled {
-                self.raw.update_overrides.insert(id);
-            } else {
-                self.raw.update_overrides.remove(&id);
-            }
-        }
-    }
-
-    impl<'a> Drop for ResourceDataMapLock<'a> {
-        fn drop(&mut self) {
-            let mut updates = HashMap::default();
-            std::mem::swap(&mut updates, &mut self.updates);
-            self.watcher.notify_update(updates.into());
+            });
         }
     }
 
@@ -1217,16 +1353,44 @@ pub mod tests {
 
     #[async_trait]
     impl ResourceSource for TestResourceSource {
-        async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-            if let Some((data, hash)) = self.inner.get(id) {
-                Ok(ResourceData::new(Box::new(smol::io::Cursor::new(data)), hash))
+        async fn find_data(
+            &self,
+            id: ResourceId,
+            _src_type: ResourceLoaderSourceType,
+            _src_select: ResourceIdSelectSlice<'_>,
+        ) -> ResourceMetadataResult {
+            if let Some((data, hash)) = self.inner.get(&id) {
+                Ok(vec![ResourceMetadata::new(Box::new(smol::io::Cursor::new(data)), hash)])
             } else {
                 Err(ResourceLoadError::NotFound(id.clone()))
             }
         }
 
-        fn watcher(&self) -> &ResourceWatcher {
-            &self.inner.watcher
+        fn set_watcher(&self, new_watcher: Option<Arc<ResourceWatcher>>) {
+            let raw = self.inner.raw.read();
+            let mut watcher = self.inner.watcher.write();
+
+            if let Some(watcher) = &*watcher {
+                let mut updates = HashMap::default();
+                for id in watcher.watched_ids() {
+                    if let Some((_, hash)) = raw.data.get(&id) {
+                        updates.insert(id, ResourceUpdate::Removed(hash.clone()));
+                    }
+                }
+                watcher.notify_bulk_update(updates);
+            }
+
+            *watcher = new_watcher;
+
+            if let Some(watcher) = &*watcher {
+                let mut updates = HashMap::default();
+                for id in watcher.watched_ids() {
+                    if let Some((_, hash)) = raw.data.get(&id) {
+                        updates.insert(id, ResourceUpdate::Added(hash.clone()));
+                    }
+                }
+                watcher.notify_bulk_update(updates);
+            }
         }
     }
 
@@ -1259,10 +1423,11 @@ pub mod tests {
         let data_maps = core::array::from_fn::<_, N, _>(|idx| {
             tuples[idx].1.clone()
         });
-        for tuple in tuples {
-            builder = builder.source(tuple.0);
+        for (idx, tuple) in tuples.into_iter().enumerate() {
+            builder = builder.source(format!("source-{idx}"), tuple.0);
         }
-        let manager = builder.build();
+        let manager = builder.build()
+            .expect("ResourceManager should build");
 
         TestResourceContext {
             manager,
@@ -1289,6 +1454,42 @@ pub mod tests {
                 id: id.into(),
                 data,
                 hash: hash.into(),
+            }
+        }
+
+        #[inline]
+        pub fn value(id: impl Into<ResourceId>) -> Self {
+            Self {
+                id: id.into(),
+                data: b"value",
+                hash: String::from("h_value"),
+            }
+        }
+
+        #[inline]
+        pub fn new_value(id: impl Into<ResourceId>) -> Self {
+            Self {
+                id: id.into(),
+                data: b"new_value",
+                hash: String::from("h_new_value"),
+            }
+        }
+
+        #[inline]
+        pub fn invalid(id: impl Into<ResourceId>) -> Self {
+            Self {
+                id: id.into(),
+                data: b"\xC0",
+                hash: String::from("h_invalid"),
+            }
+        }
+
+        #[inline]
+        pub fn new_invalid(id: impl Into<ResourceId>) -> Self {
+            Self {
+                id: id.into(),
+                data: b"new_\xC0",
+                hash: String::from("h_new_invalid"),
             }
         }
     }
@@ -1359,7 +1560,7 @@ pub mod tests {
         #[inline]
         pub fn ok(id: impl Into<ResourceId>) -> Self {
             Self {
-                entry: TestDataEntry::new(id, b"value", "h_value"),
+                entry: TestDataEntry::value(id),
                 expected: ExpectedLoadResult::Ok("value".to_string()),
             }
         }
@@ -1367,7 +1568,7 @@ pub mod tests {
         #[inline]
         pub fn ok_new(id: impl Into<ResourceId>) -> Self {
             Self {
-                entry: TestDataEntry::new(id, b"new_value", "h_new_value"),
+                entry: TestDataEntry::new_value(id),
                 expected: ExpectedLoadResult::Ok("new_value".to_string()),
             }
         }
@@ -1375,7 +1576,7 @@ pub mod tests {
         #[inline]
         pub fn read_error(id: impl Into<ResourceId>) -> Self {
             Self {
-                entry: TestDataEntry::new(id, b"\xC0", "h_invalid"),
+                entry: TestDataEntry::invalid(id),
                 expected: ExpectedLoadResult::ReadErr,
             }
         }
@@ -1383,7 +1584,7 @@ pub mod tests {
         #[inline]
         pub fn read_error_new(id: impl Into<ResourceId>) -> Self {
             Self {
-                entry: TestDataEntry::new(id, b"new_\xC0", "h_new_invalid"),
+                entry: TestDataEntry::new_invalid(id),
                 expected: ExpectedLoadResult::ReadErr,
             }
         }
@@ -1447,6 +1648,12 @@ pub mod tests {
             let mut data_map = data_maps[self.idx].lock();
             for update in self.updates {
                 update.apply(&mut data_map);
+            }
+        }
+
+        pub fn apply_locked(self, data_maps: &mut [ResourceDataMapLock]) {
+            for update in self.updates {
+                update.apply(&mut data_maps[self.idx]);
             }
         }
     }
@@ -1598,10 +1805,6 @@ pub mod tests {
         };
 
         pub(in crate::resource) use super::{
-            assert_manager_drops,
-            ref_loader,
-            setup_dependency_data,
-            timeout,
             BulkUpdate,
             ExpectedLoadInfo,
             ExpectedLoadResult,
@@ -1613,6 +1816,10 @@ pub mod tests {
             TestResLoader,
             TestVirtualLoader,
             Update,
+            assert_manager_drops,
+            ref_loader,
+            setup_dependency_data,
+            timeout,
         };
     }
 }

@@ -183,11 +183,12 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// This allows for shared storage of different adapter patterns. For example:
     /// ```
     /// use gtether::resource::manager::{ResourceFutureBoxed, ResourceManager};
+    /// # use gtether::resource::manager::ResourceManagerBuildError;
     /// use gtether::resource::IdentityLoader;
     /// use gtether::worker::WorkerPool;
     ///
     /// let workers = WorkerPool::single().start();
-    /// let manager = ResourceManager::builder().worker_config((), &workers).build();
+    /// let manager = ResourceManager::builder().worker_config((), &workers).build()?;
     ///
     /// let mut tasks: Vec<ResourceFutureBoxed<IdentityLoader>> = vec![];
     ///
@@ -201,6 +202,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     ///         .or_get_with_loader("c", IdentityLoader::default())
     ///         .to_boxed()
     /// );
+    /// # Ok::<_, ResourceManagerBuildError>(())
     /// ```
     pub fn to_boxed(self) -> ResourceFutureBoxed<'ctx, A::BaseLoader>
     where
@@ -246,6 +248,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// use gtether::resource::ErrorLoader;
     /// use gtether::resource::id::ResourceId;
     /// use gtether::resource::manager::ResourceManager;
+    /// # use gtether::resource::manager::ResourceManagerBuildError;
     /// use gtether::resource::manager::future::RetryIf;
     /// use gtether::resource::source::constant::ConstantResourceSource;
     /// use gtether::worker::WorkerPool;
@@ -256,10 +259,10 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// let workers = WorkerPool::single().start();
     /// let manager = ResourceManager::builder()
     ///     .worker_config((), &workers)
-    ///     .source(ConstantResourceSource::builder()
+    ///     .source("const", ConstantResourceSource::builder()
     ///         .resource("b", &BYTES)
     ///         .build())
-    ///     .build();
+    ///     .build()?;
     ///
     /// # future::block_on(async move {
     /// // This uses IdentityLoader based on ResourceDefaultLoader implemented for ResourceId
@@ -273,6 +276,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     ///     .await.expect("resource 'b' should load after failing");
     /// assert_eq!(*id.read(), ResourceId::from("b"));
     /// # });
+    /// # Ok::<_, ResourceManagerBuildError>(())
     /// ```
     pub fn or_get_when(
         self,
@@ -315,6 +319,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// use gtether::resource::{ErrorLoader, IdentityLoader};
     /// use gtether::resource::id::ResourceId;
     /// use gtether::resource::manager::ResourceManager;
+    /// # use gtether::resource::manager::ResourceManagerBuildError;
     /// use gtether::resource::manager::future::RetryIf;
     /// use gtether::resource::source::constant::ConstantResourceSource;
     /// use gtether::worker::WorkerPool;
@@ -325,10 +330,10 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// let workers = WorkerPool::single().start();
     /// let manager = ResourceManager::builder()
     ///     .worker_config((), &workers)
-    ///     .source(ConstantResourceSource::builder()
+    ///     .source("const", ConstantResourceSource::builder()
     ///         .resource("b", &BYTES)
     ///         .build())
-    ///     .build();
+    ///     .build()?;
     ///
     /// # future::block_on(async move {
     /// let id = manager.get_with_loader("a", IdentityLoader)
@@ -341,6 +346,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     ///     .await.expect("a resource should be found");
     /// assert_eq!(*id.read(), ResourceId::from("b"));
     /// # });
+    /// # Ok::<_, ResourceManagerBuildError>(())
     /// ```
     pub fn or_get_with_loader_when<L>(
         self,
@@ -392,6 +398,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// ```
     /// use gtether::resource::MaybeIdentityLoader;
     /// use gtether::resource::manager::ResourceManager;
+    /// # use gtether::resource::manager::ResourceManagerBuildError;
     /// use gtether::resource::manager::future::RetryIf;
     /// use gtether::worker::WorkerPool;
     /// # use smol::future;
@@ -399,7 +406,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// let workers = WorkerPool::single().start();
     /// let manager = ResourceManager::builder()
     ///     .worker_config((), &workers)
-    ///     .build();
+    ///     .build()?;
     ///
     /// # future::block_on(async move {
     /// let id = manager.get_with_loader("a", MaybeIdentityLoader)
@@ -407,6 +414,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     ///     .await.expect("a default should be loaded");
     /// assert_eq!(*id.read(), None);
     /// # });
+    /// # Ok::<_, ResourceManagerBuildError>(())
     /// ```
     pub fn or_default_when(self, retry_if: RetryIf) -> ResourceFuture<'ctx, OrDefault<A>>
     where
@@ -452,6 +460,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// ```
     /// use gtether::resource::MaybeIdentityLoader;
     /// use gtether::resource::manager::ResourceManager;
+    /// # use gtether::resource::manager::ResourceManagerBuildError;
     /// use gtether::resource::manager::future::RetryIf;
     /// use gtether::worker::WorkerPool;
     /// # use smol::future;
@@ -459,7 +468,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// let workers = WorkerPool::single().start();
     /// let manager = ResourceManager::builder()
     ///     .worker_config((), &workers)
-    ///     .build();
+    ///     .build()?;
     ///
     /// # future::block_on(async move {
     /// let id = manager.get_with_loader("a", MaybeIdentityLoader)
@@ -467,6 +476,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     ///     .await.expect("a default should be loaded");
     /// assert_eq!(*id.read(), None);
     /// # });
+    /// # Ok::<_, ResourceManagerBuildError>(())
     /// ```
     pub fn or_loader_default_when(self, retry_if: RetryIf) -> ResourceFuture<'ctx, OrLoaderDefault<A>>
     where
@@ -516,6 +526,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// use futures_util::FutureExt;
     /// use gtether::resource::MaybeIdentityLoader;
     /// use gtether::resource::manager::ResourceManager;
+    /// # use gtether::resource::manager::ResourceManagerBuildError;
     /// use gtether::resource::manager::future::RetryIf;
     /// use gtether::worker::WorkerPool;
     /// # use smol::future;
@@ -523,7 +534,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     /// let workers = WorkerPool::single().start();
     /// let manager = ResourceManager::builder()
     ///     .worker_config((), &workers)
-    ///     .build();
+    ///     .build()?;
     ///
     /// # future::block_on(async move {
     /// let id = manager.get_with_loader("a", MaybeIdentityLoader)
@@ -533,6 +544,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
     ///     .await.expect("a default should be loaded");
     /// assert_eq!(*id.read(), None);
     /// # });
+    /// # Ok::<_, ResourceManagerBuildError>(())
     /// ```
     pub fn or_default_with_when<DefaultFn>(
         self,
@@ -686,10 +698,8 @@ impl<Loader: ?Sized + ResourceLoader> ResourceFutureAdapter for GetOrLoad<Loader
             },
             GetOrLoadProj::Loading(fut) => {
                 let output = ready!(fut.poll(cx));
-                match self.project_replace(Self::Complete) {
-                    GetOrLoadProjReplace::Loading(_) => Poll::Ready(output),
-                    _ => unreachable!(),
-                }
+                self.set(Self::Complete);
+                Poll::Ready(output)
             },
             GetOrLoadProj::Complete => {
                 panic!("GetOrLoad must not be polled after it returned `Poll::Ready`")

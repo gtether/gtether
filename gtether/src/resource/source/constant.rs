@@ -1,13 +1,14 @@
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::resource::id::ResourceId;
-use crate::resource::source::ResourceData;
-use crate::resource::source::{ResourceDataResult, ResourceSource};
+use crate::resource::id::{ResourceId, ResourceIdSelectSlice};
+use crate::resource::source::{ResourceMetadata, ResourceMetadataResult, ResourceSource, ResourceUpdate};
 use crate::resource::watcher::ResourceWatcher;
-use crate::resource::ResourceLoadError;
+use crate::resource::{ResourceLoadError, ResourceLoaderSourceType};
 
 /// [ResourceSource][rs] that contains static global data.
 ///
@@ -18,7 +19,7 @@ use crate::resource::ResourceLoadError;
 /// [rs]: ResourceSource
 pub struct ConstantResourceSource {
     raw: HashMap<ResourceId, (&'static [u8], String)>,
-    watcher: ResourceWatcher,
+    watcher: Mutex<Option<Arc<ResourceWatcher>>>,
 }
 
 impl ConstantResourceSource {
@@ -32,13 +33,9 @@ impl ConstantResourceSource {
     /// [smod]: super#data-hashing
     #[inline]
     pub fn new(raw: HashMap<ResourceId, (&'static [u8], String)>) -> Self {
-        let hashes = raw.iter()
-            .map(|(id, (_, hash))| (id.clone(), hash.clone()))
-            .collect::<HashMap<_, _>>();
-        let watcher = ResourceWatcher::new(hashes);
         Self {
             raw,
-            watcher,
+            watcher: Mutex::new(None),
         }
     }
 
@@ -53,17 +50,42 @@ impl ConstantResourceSource {
 
 #[async_trait]
 impl ResourceSource for ConstantResourceSource {
-    async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-        if let Some((data, hash)) = self.raw.get(id) {
-            Ok(ResourceData::new(Box::new(*data), hash.clone()))
+    async fn find_data(
+        &self,
+        id: ResourceId,
+        _src_type: ResourceLoaderSourceType,
+        _select: ResourceIdSelectSlice<'_>,
+    ) -> ResourceMetadataResult {
+        if let Some((data, hash)) = self.raw.get(&id) {
+            Ok(vec![ResourceMetadata::new(*data, hash.clone())])
         } else {
-            Err(ResourceLoadError::NotFound(id.clone()))
+            Err(ResourceLoadError::NotFound(id))
         }
     }
 
-    #[inline]
-    fn watcher(&self) -> &ResourceWatcher {
-        &self.watcher
+    fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
+        let mut watcher_lock = self.watcher.lock();
+
+        if let Some(old_watcher) = watcher_lock.take() {
+            let watched_ids = old_watcher.watched_ids();
+            let updates = watched_ids.into_iter()
+                .filter_map(|id| {
+                    let (_, hash) = self.raw.get(&id)?;
+                    Some((id, ResourceUpdate::Removed(hash.clone())))
+                });
+            old_watcher.notify_bulk_update(updates);
+        }
+
+        if let Some(new_watcher) = watcher.as_ref() {
+            let watched_ids = new_watcher.watched_ids();
+            let updates = watched_ids.into_iter()
+                .filter_map(|id| {
+                    let (_, hash) = self.raw.get(&id)?;
+                    Some((id, ResourceUpdate::Added(hash.clone())))
+                });
+            new_watcher.notify_bulk_update(updates);
+        }
+        *watcher_lock = watcher;
     }
 }
 

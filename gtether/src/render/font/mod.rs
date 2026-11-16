@@ -21,7 +21,7 @@
 //! # use vulkano::render_pass::Subpass;
 //! use gtether::render::font::compositor::FontCompositor;
 //! use gtether::render::font::glyph::GlyphFontLoader;
-//! use gtether::render::font::sheet::{FontSheet, FontSheetRenderer, UnicodeFontSheetMap};
+//! use gtether::render::font::sheet::{FontSheetLoader, FontSheetRenderer, UnicodeFontSheetMap};
 //! # use gtether::render::{RenderTarget, Renderer};
 //! # use gtether::resource::manager::ResourceManager;
 //! use gtether::resource::manager::LoadPriority;
@@ -33,17 +33,15 @@
 //! # let render_target: Arc<dyn RenderTarget> = return;
 //! # let font_data: Vec<u8> = return;
 //!
-//! let font = resource_manager.get_with_loader(
+//! let font_sheet = resource_manager.get_with_loader(
 //!     "my_font",
-//!     GlyphFontLoader::new(renderer.clone()),
+//!     FontSheetLoader::new(
+//!         GlyphFontLoader::new(renderer.clone()),
+//!         renderer.clone(),
+//!         64.0,
+//!         Arc::new(UnicodeFontSheetMap::basic_latin()),
+//!     ),
 //! ).await.unwrap();
-//!
-//! let font_sheet = FontSheet::from_font(
-//!     &font,
-//!     renderer.clone(),
-//!     64.0,
-//!     Arc::new(UnicodeFontSheetMap::basic_latin()),
-//! ).unwrap();
 //!
 //! let font_compositor = FontCompositor::new(
 //!     FontSheetRenderer::new(

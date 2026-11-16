@@ -423,6 +423,7 @@ impl<A: Application> EngineJoinHandle<A> {
 /// use gtether::app::driver::MinimalAppDriver;
 /// use gtether::net::driver::NoNetDriver;
 /// use gtether::resource::manager::ResourceManager;
+/// # use gtether::resource::manager::ResourceManagerBuildError;
 /// use gtether::worker::WorkerPool;
 ///
 /// struct MyApp {}
@@ -439,7 +440,7 @@ impl<A: Application> EngineJoinHandle<A> {
 /// let workers = WorkerPool::single().start();
 /// let resources = ResourceManager::builder()
 ///     .worker_config((), &workers)
-///     .build();
+///     .build()?;
 ///
 /// let engine = Engine::builder()
 ///     .app(app)
@@ -447,6 +448,7 @@ impl<A: Application> EngineJoinHandle<A> {
 ///     .resources(resources)
 ///     .networking_driver(NoNetDriver::new())
 ///     .build();
+/// # Ok::<_, ResourceManagerBuildError>(())
 /// ```
 pub struct EngineBuilder<A: Application> {
     app: Option<A>,

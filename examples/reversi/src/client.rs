@@ -1,24 +1,24 @@
 use async_trait::async_trait;
 use educe::Educe;
+use gtether::Engine;
 use gtether::app::Application;
+use gtether::console::Console;
 use gtether::console::command::{Command, CommandError, CommandRegistry, ParamCountCheck};
 use gtether::console::gui::ConsoleGui;
 use gtether::console::log::ConsoleLog;
-use gtether::console::Console;
 use gtether::event::Event;
 use gtether::gui::window::winit::{CreateWindowInfo, WindowAttributes, WindowHandle, WinitDriver};
 use gtether::net::gns::GnsClientDriver;
 use gtether::net::{Networking, NetworkingError};
+use gtether::render::RendererStaleEvent;
 use gtether::render::font::glyph::GlyphFontLoader;
-use gtether::render::font::Font;
+use gtether::render::font::sheet::{FontSheet, FontSheetLoader, UnicodeFontSheetMap};
 use gtether::render::model::obj::ModelObjLoader;
 use gtether::render::model::{Model, ModelVertexNormal};
 use gtether::render::render_pass::EngineRenderPassBuilder;
 use gtether::render::uniform::Uniform;
-use gtether::render::RendererStaleEvent;
 use gtether::resource::Resource;
 use gtether::worker::WorkerPool;
-use gtether::Engine;
 use parking_lot::{Mutex, RwLock};
 use parry3d::na::Point3;
 use std::collections::HashSet;
@@ -31,8 +31,8 @@ use vulkano::image::SampleCount;
 use vulkano::render_pass::{AttachmentDescription, AttachmentLoadOp, AttachmentStoreOp};
 
 use crate::board::view::BoardView;
-use crate::render_util::{Camera, DeferredLightingRendererBootstrap, ModelTransform, PointLight, MN, VP};
-use crate::server::{PlayerConnect, ReversiServerManager, REVERSI_PORT};
+use crate::render_util::{Camera, DeferredLightingRendererBootstrap, MN, ModelTransform, PointLight, VP};
+use crate::server::{PlayerConnect, REVERSI_PORT, ReversiServerManager};
 
 #[derive(Educe)]
 #[educe(Debug)]
@@ -40,7 +40,7 @@ struct RenderData {
     model_tile: Arc<Resource<Model<ModelVertexNormal>>>,
     model_piece: Arc<Resource<Model<ModelVertexNormal>>>,
     #[educe(Debug(ignore))]
-    font: Arc<Resource<dyn Font>>,
+    font_sheet: Arc<Resource<FontSheet>>,
     transform: Arc<Uniform<MN, ModelTransform>>,
     camera: Arc<Uniform<VP, Camera>>,
     deferred_lighting: Arc<DeferredLightingRendererBootstrap>,
@@ -131,7 +131,7 @@ impl ReversiClient {
             .input_attachment("normals")
             .color_attachment("final_color")
             .handler(render_data.deferred_lighting.bootstrap())
-            .handler(board_view.bootstrap_text_renderer(render_data.font.clone()))
+            .handler(board_view.bootstrap_text_renderer(render_data.font_sheet.clone()))
             .handler(render_data.console_gui.bootstrap_renderer())
             .end_subpass()
             .build().unwrap();
@@ -218,9 +218,14 @@ impl Application for ReversiClient {
             ..Default::default()
         }).await;
 
-        let console_font = engine.resources().get_with_loader(
+        let console_font_sheet = engine.resources().get_with_loader(
             "console_font",
-            GlyphFontLoader::new(window.renderer().clone()),
+            FontSheetLoader::new(
+                GlyphFontLoader::new(window.renderer().clone()),
+                window.renderer().clone(),
+                64.0,
+                Arc::new(UnicodeFontSheetMap::basic_latin()),
+            ),
         );
         let model_tile = engine.resources().get_with_loader(
             "tile.obj",
@@ -266,16 +271,16 @@ impl Application for ReversiClient {
             ]
         );
 
-        let console_font = console_font.await.unwrap();
+        let console_font_sheet = console_font_sheet.await.unwrap();
         let console_gui = ConsoleGui::builder(self.console.clone())
             .window(&window)
-            .font(console_font.clone())
+            .font_sheet(console_font_sheet.clone())
             .build().unwrap();
 
         let render_data = RenderData {
             model_tile: model_tile.await.unwrap(),
             model_piece: model_piece.await.unwrap(),
-            font: console_font,
+            font_sheet: console_font_sheet,
             transform,
             camera,
             deferred_lighting,

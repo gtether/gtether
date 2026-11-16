@@ -1,9 +1,11 @@
 use async_trait::async_trait;
+use ordermap::OrderMap;
+use std::sync::Arc;
 
-use crate::resource::id::ResourceId;
-use crate::resource::source::{ResourceDataResult, ResourceSource, SourceIndex};
+use crate::resource::id::{ResourceId, ResourceIdIndexedExt, ResourceIdSelectSlice};
+use crate::resource::source::{ResourceMetadata, ResourceMetadataAggregate, ResourceMetadataResult, ResourceSource};
 use crate::resource::watcher::ResourceWatcher;
-use crate::resource::ResourceLoadError;
+use crate::resource::{ResourceLoadError, ResourceLoaderSourceType};
 
 /// [ResourceSource][rs] that wraps multiple sub-sources.
 ///
@@ -12,52 +14,58 @@ use crate::resource::ResourceLoadError;
 ///
 /// [rs]: ResourceSource
 pub struct ResourceSourceList<S: ResourceSource> {
-    sources: Vec<S>,
-    watcher: ResourceWatcher,
+    sources: OrderMap<ResourceId, S>,
 }
 
-impl<S: ResourceSource> FromIterator<S> for ResourceSourceList<S> {
-    fn from_iter<T: IntoIterator<Item=S>>(iter: T) -> Self {
-        let sources = iter.into_iter().collect::<Vec<_>>();
-        let watcher = ResourceWatcher::with_children(
-            (),
-            sources.iter().map(ResourceSource::watcher),
-        );
+impl<R, S> FromIterator<(R, S)> for ResourceSourceList<S>
+where
+    R: Into<ResourceId>,
+    S: ResourceSource,
+{
+    fn from_iter<T: IntoIterator<Item=(R, S)>>(iter: T) -> Self {
+        let sources = iter.into_iter()
+            .map(|(id, source)| (id.into(), source))
+            .collect::<OrderMap<_, _>>();
 
         Self {
             sources,
-            watcher,
         }
     }
 }
 
 #[async_trait]
 impl<S: ResourceSource> ResourceSource for ResourceSourceList<S> {
-    async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-        for (idx, source) in self.sources.iter().enumerate() {
-            match source.load(id).await {
-                Ok(data) => return Ok(data.wrap(idx)),
+    async fn find_data(
+        &self,
+        id: ResourceId,
+        src_type: ResourceLoaderSourceType,
+        select: ResourceIdSelectSlice<'_>
+    ) -> ResourceMetadataResult {
+        let mut output = vec![];
+        for (sub_select, _, src_id, source) in self.sources.iter_id_select(select)? {
+            match source.find_data(id, src_type, sub_select).await {
+                Ok(metadata) => {
+                    let metadata = metadata.into_iter()
+                        .map(|m| m.wrap(src_id));
+                    match ResourceMetadata::aggregate(output, metadata, src_type) {
+                        ResourceMetadataAggregate::Yield(result) => return result,
+                        ResourceMetadataAggregate::Continue(aggregate) => {
+                            output = aggregate;
+                        },
+                    }
+                },
                 Err(ResourceLoadError::NotFound(_)) => {},
                 Err(e) => return Err(e),
             }
         }
-        Err(ResourceLoadError::NotFound(id.clone()))
+        Err(ResourceLoadError::NotFound(id))
     }
 
-    async fn sub_load(&self, id: &ResourceId, sub_idx: &SourceIndex) -> ResourceDataResult {
-        if let Some(source) = self.sources.get(sub_idx.idx) {
-            match sub_idx.sub_idx() {
-                Some(sub_idx) => source.sub_load(id, sub_idx).await,
-                None => source.load(id).await,
-            }.map(|data| data.wrap(sub_idx.idx))
-        } else {
-            Err(ResourceLoadError::NotFound(id.clone()))
+    fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
+        let _update_lock = watcher.as_ref().map(|w| w.lock_updates());
+        for source in self.sources.values() {
+            source.set_watcher(watcher.clone());
         }
-    }
-
-    #[inline]
-    fn watcher(&self) -> &ResourceWatcher {
-        &self.watcher
     }
 }
 
@@ -85,10 +93,16 @@ mod tests {
         let tuples = core::array::from_fn::<_, N, _>(|_| TestResourceSource::new());
         let data_maps = core::array::from_fn::<_, N, _>(|idx| tuples[idx].1.clone());
 
-        let source = ResourceSourceList::from_iter(tuples.into_iter().map(|t| t.0));
+        let source = ResourceSourceList::from_iter(
+            tuples.into_iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    (format!("list-source-{idx}"), t.0)
+                })
+        );
 
         let manager = ResourceManager::builder()
-            .source(source)
+            .source("list-source", source)
             .worker_config(
                 ResourceManagerWorkerPriorityConfig {
                     immediate: 2,
@@ -97,7 +111,8 @@ mod tests {
                 },
                 &worker_pool,
             )
-            .build();
+            .build()
+            .expect("ResourceManager should build");
 
         TestResourceContext {
             manager,
@@ -218,46 +233,37 @@ mod tests {
     #[rstest]
     #[case::insert_lower_priority(
         BulkUpdate::new(2, [Update::Insert(TestDataEntry::new("key", b"new_value_2", "h_new_value_2"))]),
-        "value_1",
-        0, 0, // No watchers should even be triggered, so unfortunately nothing to wait on
-        [true, true, false],
+        "value_1", 1,
     )]
     #[case::insert_same_priority(
         BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("key", b"new_value_1", "h_new_value_1"))]),
-        "new_value_1",
-        1, 1,
-        [true, true, false],
+        "new_value_1", 1,
     )]
     #[case::insert_higher_priority(
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("key", b"new_value_0", "h_new_value_0"))]),
-        "new_value_0",
-        1, 1,
-        [true, false, false],
+        "new_value_0", 1,
     )]
     #[case::remove_lower_priority(
         BulkUpdate::new(2, [Update::Remove(ResourceId::from("key"))]),
-        "value_1",
-        0, 0, // No watchers should even be triggered, so unfortunately nothing to wait on
-        [true, true, false],
+        "value_1", 0,
     )]
     #[case::remove_same_priority(
         BulkUpdate::new(1, [Update::Remove(ResourceId::from("key"))]),
-        "value_2",
-        1, 1,
-        [true, true, true],
+        "value_2", 1,
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_source_order(
         test_resource_list_ctx: TestResourceContext<3>,
         #[case] update: BulkUpdate,
         #[case] expected_value: &str,
-        #[case] wait_update_attempts: usize,
         #[case] expected_update_count: usize,
-        #[case] expected_watches: [bool; 3],
     ) {
         let key = res_key("key", &TestResLoader::new("key"));
         test_resource_list_ctx.data_maps[1].lock().insert("key", b"value_1", "h_value_1");
         test_resource_list_ctx.data_maps[2].lock().insert("key", b"value_2", "h_value_2");
+        for data_map in &test_resource_list_ctx.data_maps {
+            data_map.assert_watch("key", false);
+        }
 
         // Load should retrieve "value_1", as it's earlier in the priority chain
         let value = test_resource_list_ctx.manager.get_with_loader(
@@ -270,15 +276,15 @@ mod tests {
 
         update.apply(&test_resource_list_ctx.data_maps);
         timeout(async {
-            test_resource_list_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_update_attempts).await;
-            test_resource_list_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_update_attempts).await;
+            test_resource_list_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            test_resource_list_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
         }, Duration::from_millis(500)).await;
 
         test_resource_list_ctx.manager.test_ctx().sync_update.assert_count(&key, expected_update_count);
         assert_eq!(*value.read(), expected_value.to_owned());
 
-        for (idx, expected_watch) in expected_watches.into_iter().enumerate() {
-            test_resource_list_ctx.data_maps[idx].assert_watch("key", expected_watch);
+        for data_map in &test_resource_list_ctx.data_maps {
+            data_map.assert_watch("key", true);
         }
     }
 

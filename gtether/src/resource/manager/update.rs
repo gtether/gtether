@@ -1,8 +1,8 @@
-use crate::resource::manager::dependency::DependencyGraph;
-use crate::resource::manager::load::{Cache, CacheGroupUpdateResult};
-use crate::resource::watcher::{ResourceWatcherReceiver, ResourceWatcherSender, UpdateMsg};
+use crate::resource::manager::dependency::{DependencyCheckBuilder, DependencyGraph};
+use crate::resource::manager::load::{Cache, UpdateResult};
+use crate::resource::watcher::ResourceWatcherSingleChannelReceiver;
 
-use ahash::HashSet;
+use ahash::{HashMap, HashSet};
 use parking_lot::RwLock;
 use smol::future::FutureExt;
 use smol::{channel as sc, future};
@@ -42,7 +42,7 @@ impl UpdateLock {
 
 enum State {
     Init {
-        receiver: ResourceWatcherReceiver,
+        receiver: ResourceWatcherSingleChannelReceiver,
         stop_recv: sc::Receiver<()>,
     },
     Started {
@@ -52,17 +52,14 @@ enum State {
 }
 
 pub struct UpdateManager {
-    sender: ResourceWatcherSender,
     stop_send: sc::Sender<()>,
     state: State,
 }
 
 impl UpdateManager {
-    pub fn new() -> Self {
-        let (sender, receiver) = crate::resource::watcher::update_channel();
+    pub fn new(receiver: ResourceWatcherSingleChannelReceiver) -> Self {
         let (stop_send, stop_recv) = sc::unbounded();
         Self {
-            sender,
             stop_send,
             state: State::Init { receiver, stop_recv },
         }
@@ -108,11 +105,6 @@ impl UpdateManager {
             _ => {},
         }
     }
-
-    #[inline]
-    pub fn watcher_sender(&self) -> &ResourceWatcherSender {
-        &self.sender
-    }
 }
 
 impl Drop for UpdateManager {
@@ -122,7 +114,7 @@ impl Drop for UpdateManager {
 }
 
 struct UpdateManagerThread {
-    receiver: ResourceWatcherReceiver,
+    receiver: ResourceWatcherSingleChannelReceiver,
     stop_recv: sc::Receiver<()>,
     cache: Arc<Cache>,
     dependencies: Arc<RwLock<DependencyGraph>>,
@@ -132,7 +124,7 @@ struct UpdateManagerThread {
 
 impl UpdateManagerThread {
     fn new(
-        receiver: ResourceWatcherReceiver,
+        receiver: ResourceWatcherSingleChannelReceiver,
         stop_recv: sc::Receiver<()>,
         cache: Arc<Cache>,
         dependencies: Arc<RwLock<DependencyGraph>>,
@@ -164,14 +156,10 @@ impl UpdateManagerThread {
 
     async fn loop_receive(&self) {
         'exit: loop {
-            if let Ok(msg) = self.receiver.recv().await {
+            // TODO: use bulk_update timestamp to avoid clobbering newer in-progress updates
+            if let Ok(bulk_update) = self.receiver.recv().await {
                 #[cfg(test)]
                 let _sync_block_lock = self.sync.update_block.run(()).await;
-
-                let UpdateMsg {
-                    src_idx: source_idx,
-                    bulk_update,
-                } = msg;
 
                 let update_lock = Arc::new(UpdateLock::new(
                     #[cfg(test)]
@@ -179,77 +167,111 @@ impl UpdateManagerThread {
                 ));
                 let start_lock = update_lock.start_load.write().await;
 
-                let mut dependent_update_keys = HashSet::default();
-                let mut queued_update_keys = HashSet::default();
-                'updates: for (id, update) in bulk_update.updates {
-                    trace!(%id, %source_idx, ?update, "Processing update");
+                let mut stale_keys = HashSet::default();
+                let mut stale_groups = HashSet::default();
+                let mut dependency_builders = HashMap::default();
 
-                    let (keys, deps) = {
-                        let dependency_graph = self.dependencies.read();
-                        let keys = dependency_graph.keys_for_id(id)
-                            .map(|k| k.clone())
-                            .collect::<HashSet<_>>();
-                        let deps = dependency_graph.nodes_for_id(id)
-                            .map(|node| {
-                                node.dependents().recursive()
-                                    .map(|parent| parent.key().to_box())
-                            })
-                            .flatten()
-                            .collect::<HashSet<_>>();
-                        (keys, deps)
-                    };
+                // Grab an exclusive lock to prevent e.g. new loads in the middle of starting this
+                // batch of updates. Otherwise, an inconsistent state may arise.
+                let mut cache_entries = self.cache.entries().write().await;
 
-                    let cache_entries = self.cache.entries_with_group(id).await;
-                    let group_lock = cache_entries.group(id).unwrap();
-                    let mut group = group_lock.write().await;
+                for (id, update) in bulk_update {
+                    trace!(%id, ?update, "Processing update");
 
-                    let result = group.start_update(
-                        update,
-                        &source_idx,
-                        &update_lock,
-                        &self.cache,
-                    );
-                    match result {
-                        CacheGroupUpdateResult::Skipped | CacheGroupUpdateResult::Moved => {
-                            queued_update_keys.extend(keys);
-                            continue 'updates
-                        },
-                        CacheGroupUpdateResult::Updated(keys) => {
-                            trace!(%id, %source_idx, ?keys, ?deps, "Queueing updates");
-                            queued_update_keys.extend(keys);
-                            dependent_update_keys.extend(deps);
+                    if let Some(group_lock) = cache_entries.group(id) {
+                        let mut group = group_lock.write();
+
+                        let result = group.start_update(
+                            update,
+                            &update_lock,
+                            &mut dependency_builders,
+                            &mut stale_keys,
+                            &self.cache,
+                        );
+
+                        match result {
+                            UpdateResult::Cleanup => {
+                                stale_groups.insert(id);
+                            }
+                            _ => {},
+                        }
+                    }
+
+                    // For all keys that are known dependencies but no longer exist in the manager,
+                    // we need to forcefully trigger updates because we have no way of knowing if
+                    // anything relevant has changed
+                    let dependency_graph = self.dependencies.read();
+                    for node in dependency_graph.nodes_for_id(id) {
+                        let k = node.key();
+                        if !dependency_builders.contains_key(k) {
+                            dependency_builders.insert(k.to_box(), DependencyCheckBuilder::pre_fired());
                         }
                     }
                 }
 
-                'updates: for key in dependent_update_keys.difference(&queued_update_keys) {
-                    trace!(?key, %source_idx, "Processing triggered dependent update");
-                    let id = key.id();
+                {
+                    let dependency_graph = self.dependencies.read();
+                    let keys = dependency_builders.keys().cloned().collect::<Vec<_>>();
+                    for key in keys {
+                        if let Some(node) = dependency_graph.get(&key) {
+                            'nodes: for parent in node.dependents().recursive() {
+                                let p_k = parent.key();
+                                if !dependency_builders.contains_key(p_k) {
+                                    let group_lock = match cache_entries.group(p_k.id()) {
+                                        Some(g) => g,
+                                        None => continue 'nodes,
+                                    };
+                                    let mut group = group_lock.write();
 
-                    let cache_entries = self.cache.entries().read().await;
-                    let group_lock = match cache_entries.group(id) {
-                        Some(group) => group,
-                        // No entry in the cache, this update will be ignored
-                        None => {
-                            continue 'updates
-                        }
-                    };
-                    let mut group = group_lock.write().await;
-
-                    let result = group.start_dependent_update(
-                        key,
-                        &update_lock,
-                        &self.cache,
-                    );
-                    match result {
-                        CacheGroupUpdateResult::Skipped | CacheGroupUpdateResult::Moved => {
-                            continue 'updates
-                        },
-                        CacheGroupUpdateResult::Updated(keys) => {
-                            trace!(?keys, %source_idx, "Queueing dependant updates");
+                                    match group.start_dependent_update(p_k, &update_lock, &self.cache) {
+                                        UpdateResult::Started(builder) => {
+                                            dependency_builders.insert(p_k.to_box(), builder);
+                                        },
+                                        UpdateResult::Skipped => {
+                                            stale_keys.insert(p_k.to_box());
+                                            continue 'nodes
+                                        },
+                                        UpdateResult::Cleanup => {
+                                            stale_keys.insert(p_k.to_box());
+                                            stale_groups.insert(p_k.id());
+                                            continue 'nodes
+                                        },
+                                    }
+                                }
+                                let dependency = &dependency_builders[p_k];
+                                let dependant = &dependency_builders[&key];
+                                trace!(dependency = ?p_k, dependant = ?key, "Building dependency");
+                                dependant.register(dependency);
+                            }
                         }
                     }
                 }
+
+                for (_, builder) in dependency_builders {
+                    builder.build();
+                }
+
+                for id in stale_groups {
+                    trace!(%id, "Clearing empty resource group");
+                    cache_entries.remove_group(id);
+                }
+
+                let unwatch_ids = {
+                    let mut unwatch_ids = HashSet::default();
+                    let mut dependencies = self.dependencies.write();
+                    for key in stale_keys {
+                        let new_ids = self.cache.clear_unused_dependencies(
+                            key,
+                            &cache_entries,
+                            &mut dependencies,
+                        );
+                        unwatch_ids.extend(new_ids);
+                    }
+                    unwatch_ids
+                };
+
+                drop(cache_entries);
+                self.cache.sources().unwatch_bulk(unwatch_ids).await;
 
                 // Start all updates
                 drop(start_lock);
@@ -263,19 +285,19 @@ impl UpdateManagerThread {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Debug;
-    use std::ops::RangeBounds;
     use ahash::HashSet;
     use macro_rules_attribute::apply;
     use rstest::rstest;
     use smol_macros::test as smol_test;
+    use std::fmt::Debug;
+    use std::ops::RangeBounds;
     use std::time::Duration;
     use test_log::test as test_log;
 
     use crate::resource::id::ResourceId;
     use crate::resource::manager::dependency::DependencyGraph;
     use crate::resource::manager::tests::prelude::*;
-    use crate::resource::{res_key, BoxedResKey, IdentityLoader, ResourceLoader};
+    use crate::resource::{BoxedResKey, IdentityLoader, ResourceLoader, res_key};
 
     #[rstest]
     #[test_attr(test_log(apply(smol_test)))]
@@ -308,7 +330,7 @@ mod tests {
         },
         TestDataEntry::new("key", b"new_value", "h_new_value"),
         ExpectedLoadResult::Ok(String::from("new_value")),
-        1, 2, true,
+        true, 1, 1, true, 2, 1, false,
     )]
     #[case::value_to_error(
         TestDataEntry::new("key", b"value", "h_value"),
@@ -318,7 +340,7 @@ mod tests {
         },
         TestDataEntry::new("key", b"new_\xC0", "h_new_invalid"),
         ExpectedLoadResult::ReadErr,
-        1, 2, true,
+        true, 1, 1, true, 2, 1, false,
     )]
     #[case::error_to_value(
         TestDataEntry::new("key", b"\xC0", "h_invalid"),
@@ -328,7 +350,7 @@ mod tests {
         },
         TestDataEntry::new("key", b"new_value", "h_new_value"),
         ExpectedLoadResult::Ok(String::from("new_value")),
-        0, 2, true,
+        true, 1, 0, false, 2, 1, false,
     )]
     #[case::error_to_error(
         TestDataEntry::new("key", b"\xC0", "h_invalid"),
@@ -338,17 +360,17 @@ mod tests {
         },
         TestDataEntry::new("key", b"new_\xC0", "h_new_invalid"),
         ExpectedLoadResult::ReadErr,
-        0, 2, true,
+        true, 1, 0, false, 2, 0, true,
     )]
     #[case::virtual_value_to_value(
         TestDataEntry::new("key", b"value", "h_value"),
         ExpectedLoadInfo {
-            load_info: TestLoadInfo::new("key", TestVirtualLoader::new(String::from("value"))),
-            expected: ExpectedLoadResult::Ok(String::from("value")),
+            load_info: TestLoadInfo::new("key", TestVirtualLoader::new(String::from("virtual_value"))),
+            expected: ExpectedLoadResult::Ok(String::from("virtual_value")),
         },
         TestDataEntry::new("key", b"new_value", "h_new_value"),
-        ExpectedLoadResult::Ok(String::from("value")),
-        0, 0, false,
+        ExpectedLoadResult::Ok(String::from("virtual_value")),
+        false, 0, 0, false, 0, 1, false,
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_update<L, A>(
@@ -357,9 +379,13 @@ mod tests {
         #[case] start_expected: ExpectedLoadInfo<L, A>,
         #[case] end_data: TestDataEntry,
         #[case] end_expected: ExpectedLoadResult<A>,
+        #[case] expected_load_watch: bool,
+        #[case] wait_count: usize,
         #[case] expected_update_count: usize,
+        #[case] expected_update_watch: bool,
         #[case] expected_data_load_count: usize,
-        #[case] expected_should_watch: bool,
+        #[case] expected_drop_count: usize,
+        #[case] expected_drop_watch: bool,
     )
     where
         L: ResourceLoader + Clone,
@@ -371,7 +397,6 @@ mod tests {
         {
             let mut data_map = test_resource_ctx.data_maps[0].lock();
             data_map.insert(start_data.id, start_data.data, start_data.hash);
-            data_map.set_trigger_update_override(start_data.id, true);
         }
 
         test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, false);
@@ -380,7 +405,7 @@ mod tests {
             start_expected.load_info.loader.clone(),
         ).await;
         let value = start_expected.expected.assert_matches(result);
-        test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_should_watch);
+        test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_load_watch);
         test_resource_ctx.manager.test_ctx().sync_update_block.assert_count(&(), 0);
 
         {
@@ -393,13 +418,15 @@ mod tests {
         }
 
         timeout(async {
-            test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
-            test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
+            test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_count).await;
+            test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_count).await;
         }, Duration::from_millis(500)).await;
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, expected_update_count);
+        test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_update_watch);
+
         match end_expected {
             ExpectedLoadResult::Ok(expected_value) => {
-                match value {
+                match &value {
                     Some(value) => {
                         assert_eq!(*value.read(), expected_value);
                     },
@@ -430,52 +457,49 @@ mod tests {
             },
         }
         test_resource_ctx.data_maps[0].assert_load_count(start_expected.load_info.id, expected_data_load_count);
-        test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_should_watch);
+        test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_load_watch);
+
+        drop(value);
+        timeout(async {
+            test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, expected_drop_count).await;
+        }, Duration::from_millis(500)).await;
+        test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_drop_watch);
     }
 
     #[rstest]
     #[case::insert_lower_priority(
         BulkUpdate::new(2, [Update::Insert(TestDataEntry::new("key", b"new_value_2", "h_new_value_2"))]),
-        "value_1",
-        0, 0, // No watchers should even be triggered, so unfortunately nothing to wait on
-        [true, true, false],
+        "value_1", 1,
     )]
     #[case::insert_same_priority(
         BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("key", b"new_value_1", "h_new_value_1"))]),
-        "new_value_1",
-        1, 1,
-        [true, true, false],
+        "new_value_1", 1,
     )]
     #[case::insert_higher_priority(
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("key", b"new_value_0", "h_new_value_0"))]),
-        "new_value_0",
-        1, 1,
-        [true, false, false],
+        "new_value_0", 1,
     )]
     #[case::remove_lower_priority(
         BulkUpdate::new(2, [Update::Remove(ResourceId::from("key"))]),
-        "value_1",
-        0, 0, // No watchers should even be triggered, so unfortunately nothing to wait on
-        [true, true, false],
+        "value_1", 0,
     )]
     #[case::remove_same_priority(
         BulkUpdate::new(1, [Update::Remove(ResourceId::from("key"))]),
-        "value_2",
-        1, 1,
-        [true, true, true],
+        "value_2", 1,
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_update_source_order(
         test_resource_ctx: TestResourceContext<3>,
         #[case] update: BulkUpdate,
         #[case] expected_value: &str,
-        #[case] wait_update_attempts: usize,
         #[case] expected_update_count: usize,
-        #[case] expected_watches: [bool; 3],
     ) {
         let key = res_key("key", &TestResLoader::new("key"));
         test_resource_ctx.data_maps[1].lock().insert("key", b"value_1", "h_value_1");
         test_resource_ctx.data_maps[2].lock().insert("key", b"value_2", "h_value_2");
+        for data_map in &test_resource_ctx.data_maps {
+            data_map.assert_watch("key", false);
+        }
 
         // Load should retrieve "value_1", as it's earlier in the priority chain
         let value = test_resource_ctx.manager.get_with_loader(
@@ -488,15 +512,15 @@ mod tests {
 
         update.apply(&test_resource_ctx.data_maps);
         timeout(async {
-            test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_update_attempts).await;
-            test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_update_attempts).await;
+            test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
         }, Duration::from_millis(500)).await;
 
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, expected_update_count);
         assert_eq!(*value.read(), expected_value.to_owned());
 
-        for (idx, expected_watch) in expected_watches.into_iter().enumerate() {
-            test_resource_ctx.data_maps[idx].assert_watch("key", expected_watch);
+        for data_map in &test_resource_ctx.data_maps {
+            data_map.assert_watch("key", true);
         }
     }
 
@@ -574,6 +598,7 @@ mod tests {
             load_info: TestLoadInfo::new("a", TestResChainLoader::default()),
             expected: ExpectedLoadResult::Ok(vec!["a:b:value"]),
         }],
+        [res_key("b", &TestResChainLoader)],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("b", b"new_value", "h_new_value"))]),
         [vec!["a:b:new_value"]],
         [
@@ -594,6 +619,7 @@ mod tests {
             load_info: TestLoadInfo::new("a", TestResChainLoader::default()),
             expected: ExpectedLoadResult::Ok(vec!["a:b:value"]),
         }],
+        [res_key("b", &TestResChainLoader)],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("a", b"c", "h_new_a_dep"))]),
         [vec!["a:c:other_value"]],
         [
@@ -616,6 +642,10 @@ mod tests {
             load_info: TestLoadInfo::new("a", TestResChainLoader::default()),
             expected: ExpectedLoadResult::Ok(vec!["a:b:c:value"]),
         }],
+        [
+            res_key("b", &TestResChainLoader),
+            res_key("c", &TestResChainLoader)
+        ],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_value"))]),
         [vec!["a:b:c:new_value"]],
         [
@@ -636,6 +666,7 @@ mod tests {
             load_info: TestLoadInfo::new("a", ref_loader!(VRef("b"):TestResLoader::new("b"))),
             expected: ExpectedLoadResult::Ok(ExpectedResourceRef::new(vec!["value"])),
         }],
+        [],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("b", b"new_value", "h_new_value"))]),
         [ExpectedResourceRef::new(vec!["new_value"])],
         [
@@ -688,6 +719,13 @@ mod tests {
                     "a2:b2:c2:value2", "a2:b2:c3:value3",
                 ]),
             },
+        ],
+        [
+            res_key("b1", &TestResChainLoader),
+            res_key("b2", &TestResChainLoader),
+            res_key("c1", &TestResChainLoader),
+            res_key("c2", &TestResChainLoader),
+            res_key("c3", &TestResChainLoader),
         ],
         BulkUpdate::new(0, [
             Update::Insert(TestDataEntry::new("a1", b"b1", "h_new_a1")),
@@ -751,6 +789,12 @@ mod tests {
                 "a:b3:c:value",
             ]),
         }],
+        [
+            res_key("b1", &TestResChainLoader),
+            res_key("b2", &TestResChainLoader),
+            res_key("b3", &TestResChainLoader),
+            res_key("c", &TestResChainLoader),
+        ],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_c"))]),
         [vec![
             "a:b1:c:new_value",
@@ -783,6 +827,7 @@ mod tests {
         #[case] dependency_graph: DependencyGraph,
         #[case] data_entries: impl IntoIterator<Item=TestDataEntry>,
         #[case] initial_entries: impl IntoIterator<Item=ExpectedLoadInfo<L, A>>,
+        #[case] wait_drops: impl IntoIterator<Item=BoxedResKey>,
         #[case] update: BulkUpdate,
         #[case] expected_values: impl IntoIterator<Item=A>,
         #[case] expected_load_counts: impl IntoIterator<Item=(BoxedResKey, impl RangeBounds<usize> + Debug)>,
@@ -815,6 +860,12 @@ mod tests {
             values.push(value);
         }
 
+        timeout(async {
+            for key in wait_drops {
+                test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, 1).await;
+            }
+        }, Duration::from_millis(500)).await;
+
         // Reset counts so we can assert on just the ones resulting from updates
         test_resource_ctx.manager.test_ctx().clear();
         update.apply(&test_resource_ctx.data_maps);
@@ -836,6 +887,153 @@ mod tests {
         }
         for (id, expected_count) in expected_data_load_counts.into_iter() {
             test_resource_ctx.data_maps[0].assert_load_count(id, expected_count);
+        }
+    }
+
+    #[rstest]
+    #[case::lower_priority_gap(
+        [
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(CRef:CRef:StringLoader)),
+                    [res_key("b", &ref_loader!(CRef:StringLoader))]
+                )
+                .add(
+                    res_key("b", &ref_loader!(CRef:StringLoader)),
+                    [res_key("c", &StringLoader)]
+                )
+                .build()),
+        ],
+        [(1, TestDataEntry::new("c", b"value", "h_value"))],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", ref_loader!(CRef:CRef:StringLoader)),
+            expected: ExpectedLoadResult::Ok(ExpectedResourceRef::new(vec![
+                ExpectedResourceRef::new(vec!["value"]),
+            ])),
+        }],
+        [
+            BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_value"))]),
+            BulkUpdate::new(2, [Update::Insert(TestDataEntry::new("b", b"d", "h_new_dep_d"))]),
+        ],
+        [
+            (res_key("b", &ref_loader!(CRef:StringLoader)), 1),
+            (res_key("c", &StringLoader), 1),
+        ],
+        [ExpectedResourceRef::new(vec![
+            ExpectedResourceRef::new(vec!["new_value"]),
+        ])],
+        [
+            (res_key("a", &ref_loader!(CRef:CRef:StringLoader)), 1..=1),
+            (res_key("b", &ref_loader!(CRef:StringLoader)), 1..=1),
+            (res_key("c", &StringLoader), 1..=1),
+        ],
+        [(1, "a", 2), (1, "b", 2), (1, "c", 2)],
+    )]
+    #[case::higher_priority_gap(
+        [
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(CRef:CRef:StringLoader)),
+                    [res_key("b", &ref_loader!(CRef:StringLoader))]
+                )
+                .add(
+                    res_key("b", &ref_loader!(CRef:StringLoader)),
+                    [res_key("c", &StringLoader)]
+                )
+                .build()),
+        ],
+        [
+            (1, TestDataEntry::new("c", b"value", "h_value")),
+            (0, TestDataEntry::new("d", b"other_value", "h_other_value")),
+        ],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", ref_loader!(CRef:CRef:StringLoader)),
+            expected: ExpectedLoadResult::Ok(ExpectedResourceRef::new(vec![
+                ExpectedResourceRef::new(vec!["value"]),
+            ])),
+        }],
+        [
+            BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_value"))]),
+            BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("b", b"d", "h_new_dep_d"))]),
+        ],
+        [
+            (res_key("b", &ref_loader!(CRef:StringLoader)), 1),
+            (res_key("c", &StringLoader), 1),
+        ],
+        [ExpectedResourceRef::new(vec![
+            ExpectedResourceRef::new(vec!["other_value"]),
+        ])],
+        [
+            (res_key("a", &ref_loader!(CRef:CRef:StringLoader)), 1..=1),
+            (res_key("b", &ref_loader!(CRef:StringLoader)), 1..=1),
+            (res_key("d", &StringLoader), 1..=1),
+        ],
+        [(1, "a", 2), (0, "b", 1), (1, "b", 1), (1, "c", 2), (0, "d", 1)],
+    )]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_update_dependencies_multi_source<L, A>(
+        test_resource_ctx: TestResourceContext<3>,
+        #[case] dependency_graphs: impl IntoIterator<Item=(usize, DependencyGraph)>,
+        #[case] data_entries: impl IntoIterator<Item=(usize, TestDataEntry)>,
+        #[case] initial_entries: impl IntoIterator<Item=ExpectedLoadInfo<L, A>>,
+        #[case] updates: impl IntoIterator<Item=BulkUpdate>,
+        #[case] wait_counts: impl IntoIterator<Item=(BoxedResKey, usize)>,
+        #[case] expected_values: impl IntoIterator<Item=A>,
+        #[case] expected_load_counts: impl IntoIterator<Item=(BoxedResKey, impl RangeBounds<usize> + Debug)>,
+        #[case] expected_data_load_counts: impl IntoIterator<Item=(usize, impl Into<ResourceId>, usize)>,
+    )
+    where
+        L: ResourceLoader,
+        L::Output: Debug + Sized,
+        A: Debug + PartialEq<L::Output>,
+    {
+        for (idx, dependency_graph) in dependency_graphs {
+            setup_dependency_data(&test_resource_ctx.data_maps[idx], &dependency_graph);
+        }
+        for (idx, entry) in data_entries {
+            let mut data_map = test_resource_ctx.data_maps[idx].lock();
+            data_map.insert(entry.id, entry.data, entry.hash);
+        }
+
+        let mut values = Vec::new();
+        for entry in initial_entries.into_iter() {
+            let result = test_resource_ctx.manager.get_with_loader(
+                entry.load_info.id,
+                entry.load_info.loader,
+            ).await;
+            let value = entry.expected.assert_matches(result)
+                .expect("Error expectations not supported in this test");
+            values.push(value);
+        }
+
+        // Reset counts so we can assert on just the ones resulting from updates
+        test_resource_ctx.manager.test_ctx().clear();
+
+        {
+            let mut locks = test_resource_ctx.data_maps.iter()
+                .map(|data_map| data_map.lock())
+                .collect::<Vec<_>>();
+            for update in updates {
+                update.apply_locked(&mut locks);
+            }
+        }
+
+        timeout(async {
+            test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            for (key, count) in wait_counts {
+                test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, count).await;
+            }
+        }, Duration::from_millis(500)).await;
+
+        for (idx, expected_value) in expected_values.into_iter().enumerate() {
+            assert_eq!(&expected_value, &*values[idx].read());
+        }
+
+        for (key, expected_range) in expected_load_counts.into_iter() {
+            test_resource_ctx.manager.test_ctx().sync_load.assert_count_range(&key, expected_range);
+        }
+        for (idx, id, expected_count) in expected_data_load_counts.into_iter() {
+            test_resource_ctx.data_maps[idx].assert_load_count(id, expected_count);
         }
     }
 }

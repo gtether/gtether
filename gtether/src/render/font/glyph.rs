@@ -1,5 +1,6 @@
 use ab_glyph::{Font as _Font, OutlinedGlyph, ScaleFont as _ScaleFont};
 use async_trait::async_trait;
+use educe::Educe;
 use glm::TVec2;
 use image::{DynamicImage, Rgba};
 use smol::io::AsyncReadExt;
@@ -15,7 +16,7 @@ use crate::render::font::size::{FontSizer, ScaledFontSize};
 use crate::render::font::{CharImgData, Font};
 use crate::render::{Renderer, RendererId, RendererPostEvent};
 use crate::resource::manager::ResourceLoadContext;
-use crate::resource::{ResourceLoadError, ResourceLoader, ResourceMut, ResourceReadData};
+use crate::resource::{ResourceLoadDataSet, ResourceLoadError, ResourceLoader, ResourceMut};
 
 pub use ab_glyph::InvalidFont;
 
@@ -227,6 +228,8 @@ impl Font for GlyphFont {
 /// between render passes.
 ///
 /// [rdr]: RendererHandle
+#[derive(Educe)]
+#[educe(Clone)]
 pub struct GlyphFontLoader {
     renderer: Arc<Renderer>,
 }
@@ -244,7 +247,7 @@ impl ResourceLoader for GlyphFontLoader {
 
     async fn load(
         &self,
-        mut data: ResourceReadData,
+        mut data: ResourceLoadDataSet,
         _ctx: &ResourceLoadContext,
     ) -> Result<Box<dyn Font>, ResourceLoadError> {
         let mut buffer = Vec::new();
