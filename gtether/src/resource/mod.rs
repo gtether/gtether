@@ -655,6 +655,9 @@ pub enum ResourceLoaderSourceType {
     /// The first source that contains data for the specified [ID](ResourceId) will be used.
     FirstFound,
 
+    /// Aggregate data from all sources that can provide it for the specified [ID](ResourceId).
+    All,
+
     /// No resource sources will be used.
     ///
     /// This is useful for resource loaders that don't rely on data themselves, such as composite

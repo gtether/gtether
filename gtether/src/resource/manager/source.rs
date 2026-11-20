@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::trace;
 
 use crate::resource::id::{ResourceId, ResourceIdIndexedExt, ResourceIdSelection};
-use crate::resource::source::{ResourceMetadataResult, ResourceSource};
+use crate::resource::source::{ResourceMetadata, ResourceMetadataAggregate, ResourceMetadataResult, ResourceSource};
 use crate::resource::watcher::{ResourceWatcher, ResourceWatcherConfiguration, ResourceWatcherSingleChannelCore, ResourceWatcherSingleChannelReceiver};
 use crate::resource::{ResourceLoadError, ResourceLoaderSourceType};
 
@@ -72,22 +72,23 @@ impl Sources {
         for (sub_select, _, src_id, source) in iter {
             match source.find_data(id, src_type, sub_select).await {
                 Ok(metadata) => {
-                    output.extend(
-                        metadata.into_iter()
-                            .map(|metadata| metadata.wrap(src_id))
-                    );
-                    match src_type {
-                        ResourceLoaderSourceType::FirstFound => return Ok(output),
-                        ResourceLoaderSourceType::Virtual => return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "cannot yield data for virtual source type",
-                        ).into()),
+                    let metadata = metadata.into_iter()
+                        .map(|m| m.wrap(src_id));
+                    match ResourceMetadata::aggregate(output, metadata, src_type) {
+                        ResourceMetadataAggregate::Yield(result) => return result,
+                        ResourceMetadataAggregate::Continue(aggregate) => {
+                            output = aggregate;
+                        },
                     }
                 },
                 Err(ResourceLoadError::NotFound(_)) => {},
                 Err(e) => return Err(e),
             }
         }
-        Err(ResourceLoadError::NotFound(id))
+        if output.is_empty() {
+            Err(ResourceLoadError::NotFound(id))
+        } else {
+            Ok(output)
+        }
     }
 }

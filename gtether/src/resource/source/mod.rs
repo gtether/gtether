@@ -158,7 +158,11 @@
 //!                 Err(e) => return Err(e),
 //!             }
 //!         }
-//!         Err(ResourceLoadError::NotFound(id))
+//!         if output.is_empty() {
+//!             Err(ResourceLoadError::NotFound(id))
+//!         } else {
+//!             Ok(output)
+//!         }
 //!     }
 //!
 //!     fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {
@@ -306,6 +310,7 @@ impl ResourceMetadata {
         total_metadata.extend(new_metadata.into_iter());
         match src_type {
             ResourceLoaderSourceType::FirstFound => ResourceMetadataAggregate::Yield(Ok(total_metadata)),
+            ResourceLoaderSourceType::All => ResourceMetadataAggregate::Continue(total_metadata),
             ResourceLoaderSourceType::Virtual => ResourceMetadataAggregate::Yield(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "cannot yield data for virtual source type",

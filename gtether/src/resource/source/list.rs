@@ -58,7 +58,11 @@ impl<S: ResourceSource> ResourceSource for ResourceSourceList<S> {
                 Err(e) => return Err(e),
             }
         }
-        Err(ResourceLoadError::NotFound(id))
+        if output.is_empty() {
+            Err(ResourceLoadError::NotFound(id))
+        } else {
+            Ok(output)
+        }
     }
 
     fn set_watcher(&self, watcher: Option<Arc<ResourceWatcher>>) {

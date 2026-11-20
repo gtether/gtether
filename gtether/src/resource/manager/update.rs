@@ -294,10 +294,11 @@ mod tests {
     use std::time::Duration;
     use test_log::test as test_log;
 
-    use crate::resource::id::ResourceId;
+    use crate::resource::id::{ResourceId, ResourceIdChain, ResourceIdSelection};
     use crate::resource::manager::dependency::DependencyGraph;
     use crate::resource::manager::tests::prelude::*;
     use crate::resource::{BoxedResKey, IdentityLoader, ResourceLoader, res_key};
+    use crate::resource::manager::LoadConfigOptions;
 
     #[rstest]
     #[test_attr(test_log(apply(smol_test)))]
@@ -558,6 +559,86 @@ mod tests {
 
         assert_eq!(*string_value.read(), "new_value".to_owned());
         assert_eq!(*id_value.read(), ResourceId::from("key"));
+    }
+
+    #[rstest]
+    #[case::first_found_before(
+        TestResLoader::new("key"),
+        ResourceIdChain::new("source-1")..,
+        BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("key", b"new_value", "h_new_value"))]),
+        "B",
+    )]
+    #[case::first_found_inside(
+        TestResLoader::new("key"),
+        ResourceIdChain::new("source-1")..,
+        BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("key", b"new_value", "h_new_value"))]),
+        "new_value",
+    )]
+    #[case::first_found_after(
+        TestResLoader::new("key"),
+        ..=ResourceIdChain::new("source-1"),
+        BulkUpdate::new(2, [Update::Insert(TestDataEntry::new("key", b"new_value", "h_new_value"))]),
+        "A",
+    )]
+    #[case::all_before(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1")..,
+        BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("key", b"new_value", "h_new_value"))]),
+        "BC",
+    )]
+    #[case::all_inside(
+        TestResLoader::new_all("key"),
+        ..,
+        BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("key", b"new_value", "h_new_value"))]),
+        "Anew_valueC",
+    )]
+    #[case::all_after(
+        TestResLoader::new_all("key"),
+        ..=ResourceIdChain::new("source-1"),
+        BulkUpdate::new(2, [Update::Insert(TestDataEntry::new("key", b"new_value", "h_new_value"))]),
+        "AB",
+    )]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_update_selection(
+        test_resource_ctx: TestResourceContext<3>,
+        #[case] loader: TestResLoader,
+        #[case] selection: impl Into<ResourceIdSelection>,
+        #[case] update: BulkUpdate,
+        #[case] expected_value: impl Into<String>,
+    ) {
+        let id = loader.expected_id();
+        let key = res_key(id, &loader);
+
+        test_resource_ctx.data_maps[0].lock().insert(id, b"A", "h_a");
+        test_resource_ctx.data_maps[1].lock().insert(id, b"B", "h_b");
+        test_resource_ctx.data_maps[2].lock().insert(id, b"C", "h_c");
+        for data_map in &test_resource_ctx.data_maps {
+            data_map.assert_watch(id, false);
+        }
+
+        let value = test_resource_ctx.manager.get_with_loader_config(
+            id,
+            loader,
+            LoadConfigOptions {
+                selection: Some(selection.into()),
+                ..Default::default()
+            },
+        ).await.expect(&format!("Resource should load for '{id}'"));
+
+        test_resource_ctx.manager.test_ctx().sync_update_block.assert_count(&(), 0);
+        test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
+
+        update.apply(&test_resource_ctx.data_maps);
+        timeout(async {
+            test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
+        }, Duration::from_millis(500)).await;
+
+        assert_eq!(*value.read(), expected_value.into());
+
+        for data_map in &test_resource_ctx.data_maps {
+            data_map.assert_watch(id, true);
+        }
     }
 
     #[rstest]
@@ -969,6 +1050,63 @@ mod tests {
             (res_key("d", &StringLoader), 1..=1),
         ],
         [(1, "a", 2), (0, "b", 1), (1, "b", 1), (1, "c", 2), (0, "d", 1)],
+    )]
+    #[case::all_source(
+        [
+            (0, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("b", &StringLoader)]
+                )
+                .build()),
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("c", &StringLoader)]
+                )
+                .build()),
+            (2, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("d", &StringLoader)]
+                )
+                .build()),
+        ],
+        [
+            (1, TestDataEntry::new("b", b"vB", "h_vB")),
+            (1, TestDataEntry::new("c", b"vC", "h_vC")),
+            (2, TestDataEntry::new("d", b"vD", "h_vD")),
+            (0, TestDataEntry::new("e", b"vE", "h_VE")),
+        ],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", ref_loader!(ARef:StringLoader)),
+            expected: ExpectedLoadResult::Ok(ExpectedResourceRef::new(vec![
+                "vB", "vC", "vD",
+            ])),
+        }],
+        [
+            BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("a", b"e", "h_new_dep_e"))]),
+            BulkUpdate::new(1, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_value"))]),
+        ],
+        [
+            (res_key("a", &ref_loader!(ARef:StringLoader)), 1),
+            (res_key("c", &StringLoader), 1),
+        ],
+        [ExpectedResourceRef::new(vec!["vE", "new_value", "vD"])],
+        [
+            (res_key("a", &ref_loader!(ARef:StringLoader)), 1..=1),
+            (res_key("b", &StringLoader), 0..=0),
+            (res_key("c", &StringLoader), 1..=1),
+            (res_key("d", &StringLoader), 0..=0),
+            (res_key("e", &StringLoader), 1..=1),
+        ],
+        [
+            (0, "a", 2), (1, "a", 2), (2, "a", 2),
+            (1, "b", 1),
+            (1, "c", 2),
+            (2, "d", 1),
+            (0, "e", 1),
+        ],
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_update_dependencies_multi_source<L, A>(

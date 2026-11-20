@@ -860,6 +860,7 @@ pub mod tests {
     #[derive(Clone)]
     pub(in crate::resource) struct TestResLoader {
         expected_id: ResourceId,
+        load_all: bool,
     }
 
     impl TestResLoader {
@@ -867,14 +868,27 @@ pub mod tests {
         pub fn new(expected_id: impl Into<ResourceId>) -> Self {
             Self {
                 expected_id: expected_id.into(),
+                load_all: false,
             }
+        }
+
+        pub fn new_all(expected_id: impl Into<ResourceId>) -> Self {
+            Self {
+                expected_id: expected_id.into(),
+                load_all: true,
+            }
+        }
+
+        #[inline]
+        pub fn expected_id(&self) -> ResourceId {
+            self.expected_id
         }
     }
 
     #[async_trait]
     impl ResourceLoader for TestResLoader {
         type Output = String;
-        type Key = ResourceId;
+        type Key = (ResourceId, bool);
 
         async fn load(
             &self,
@@ -887,7 +901,16 @@ pub mod tests {
 
         #[inline]
         fn key(&self) -> Self::Key {
-            self.expected_id
+            (self.expected_id, self.load_all)
+        }
+
+        #[inline]
+        fn source_type(&self) -> ResourceLoaderSourceType {
+            if self.load_all {
+                ResourceLoaderSourceType::All
+            } else {
+                ResourceLoaderSourceType::FirstFound
+            }
         }
     }
 
@@ -946,6 +969,7 @@ pub mod tests {
     #[derive(Clone)]
     pub(in crate::resource) struct TestRefLoader<L: ResourceLoader> {
         loader: L,
+        load_all: bool,
     }
 
     impl<L: ResourceLoader> TestRefLoader<L> {
@@ -953,6 +977,15 @@ pub mod tests {
         pub fn new(loader: L) -> Self {
             Self {
                 loader,
+                load_all: false,
+            }
+        }
+
+        #[inline]
+        pub fn new_all(loader: L) -> Self {
+            Self {
+                loader,
+                load_all: true,
             }
         }
     }
@@ -963,15 +996,22 @@ pub mod tests {
         L: ResourceLoader + Clone,
     {
         type Output = TestResRef<L::Output>;
-        type Key = L::Key;
+        type Key = (L::Key, bool);
 
         async fn load(
             &self,
-            mut data: ResourceLoadDataSet,
+            data: ResourceLoadDataSet,
             ctx: &ResourceLoadContext,
         ) -> Result<Box<TestResRef<L::Output>>, ResourceLoadError> {
             let mut ids = String::new();
-            data.read_to_string(&mut ids).await?;
+            for mut datum in data {
+                if !ids.is_empty() {
+                    ids.push(':');
+                }
+                let mut sub_ids = String::new();
+                datum.read_to_string(&mut sub_ids).await?;
+                ids += &sub_ids;
+            }
 
             let futs = ids.split(':')
                 .map(|id| ctx.get_with_loader(id, self.loader.clone()))
@@ -988,7 +1028,16 @@ pub mod tests {
 
         #[inline]
         fn key(&self) -> Self::Key {
-            self.loader.key()
+            (self.loader.key(), self.load_all)
+        }
+
+        #[inline]
+        fn source_type(&self) -> ResourceLoaderSourceType {
+            if self.load_all {
+                ResourceLoaderSourceType::All
+            } else {
+                ResourceLoaderSourceType::FirstFound
+            }
         }
     }
 
@@ -1110,6 +1159,7 @@ pub mod tests {
         ( $final:expr ) => { $final };
         ( ():$($rem:tt)* ) => { crate::resource::manager::tests::TestRefLoader::new(ref_loader!($($rem)*)) };
         ( Ref:$($rem:tt)* ) => { crate::resource::manager::tests::TestRefLoader::new(ref_loader!($($rem)*)) };
+        ( ARef:$($rem:tt)* ) => { crate::resource::manager::tests::TestRefLoader::new_all(ref_loader!($($rem)*)) };
         ( CRef:$($rem:tt)* ) => { crate::resource::manager::tests::TestCachedRefLoader::new(ref_loader!($($rem)*)) };
         ( VRef($id:literal):$($rem:tt)* ) => { crate::resource::manager::tests::TestVirtualRefLoader::new($id, ref_loader!($($rem)*)) };
     }
@@ -1152,6 +1202,56 @@ pub mod tests {
 
         #[inline(always)]
         fn key(&self) -> Self::Key { () }
+    }
+
+    #[derive(Default, Clone)]
+    pub(in crate::resource) struct TestAllResChainLoader;
+
+    #[async_trait]
+    impl ResourceLoader for TestAllResChainLoader {
+        type Output = Vec<String>;
+        type Key = ();
+
+        async fn load(
+            &self,
+            data: ResourceLoadDataSet,
+            ctx: &ResourceLoadContext,
+        ) -> Result<Box<Vec<String>>, ResourceLoadError> {
+            let mut values_str = String::new();
+            for mut datum in data {
+                if !values_str.is_empty() {
+                    values_str.push(':');
+                }
+                let mut sub_values_str = String::new();
+                datum.read_to_string(&mut sub_values_str).await?;
+                values_str += &sub_values_str;
+            }
+
+            let mut values = Vec::new();
+            for value in values_str.split(':') {
+                match ctx.get_with_loader(value, Self::default()).await {
+                    Ok(resource) => {
+                        for sub_value in &*resource.read() {
+                            values.push(ctx.key().id().to_string() + ":" + sub_value);
+                        }
+                    },
+                    Err(ResourceLoadError::NotFound(_)) => {
+                        values.push(ctx.key().id().to_string() + ":" + value);
+                    },
+                    Err(error) => return Err(error),
+                }
+            }
+
+            Ok(Box::new(values))
+        }
+
+        #[inline(always)]
+        fn key(&self) -> Self::Key { () }
+
+        #[inline(always)]
+        fn source_type(&self) -> ResourceLoaderSourceType {
+            ResourceLoaderSourceType::All
+        }
     }
 
     #[derive(Debug)]
@@ -1810,6 +1910,7 @@ pub mod tests {
             ExpectedLoadResult,
             ExpectedResourceRef,
             StringLoader,
+            TestAllResChainLoader,
             TestDataEntry,
             TestLoadInfo,
             TestResChainLoader,

@@ -280,7 +280,11 @@ impl<S: ResourceSource> ResourceSource for ResourceSourceDynamic<S> {
                 Err(e) => return Err(e),
             }
         }
-        Err(ResourceLoadError::NotFound(id))
+        if output.is_empty() {
+            Err(ResourceLoadError::NotFound(id))
+        } else {
+            Ok(output)
+        }
     }
 
     fn set_watcher(&self, new_watcher: Option<Arc<ResourceWatcher>>) {

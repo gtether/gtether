@@ -517,7 +517,7 @@ where
     async fn load(&self, ctx: ResourceLoadContext) -> Result<C::Output, ResourceLoadError> {
         let source_type = self.load_params.loader.source_type();
         let data = match source_type {
-            ResourceLoaderSourceType::FirstFound => {
+            ResourceLoaderSourceType::FirstFound | ResourceLoaderSourceType::All => {
                 let metadata = self.sources.find_data(
                     self.id,
                     source_type,
@@ -528,8 +528,10 @@ where
                 let first_metadata = metadata.first()
                     .ok_or("missing first metadata")?;
 
-                if let Some(cached) = self.cache_type.check_cache_output(first_metadata).await {
-                    return Ok(cached)
+                if source_type == ResourceLoaderSourceType::FirstFound {
+                    if let Some(cached) = self.cache_type.check_cache_output(first_metadata).await {
+                        return Ok(cached)
+                    }
                 }
 
                 if let Some(cache) = self.cache.upgrade() {
@@ -1262,12 +1264,13 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
         for (k, entry) in self.entries.iter_mut() {
             match (update_type, entry.loader.source_type()) {
                 (CacheGroupUpdateType::SkipFirstFound, ResourceLoaderSourceType::FirstFound) |
-                (CacheGroupUpdateType::SkipFirstFound | CacheGroupUpdateType::All, ResourceLoaderSourceType::Virtual) => {
+                (_, ResourceLoaderSourceType::Virtual) => {
                     #[cfg(test)]
                     update_lock.sync.update.mark_attempt(res_key(entry.id, &*entry.loader));
                     continue
                 },
-                (CacheGroupUpdateType::All, ResourceLoaderSourceType::FirstFound) => {
+                (CacheGroupUpdateType::All, ResourceLoaderSourceType::FirstFound) |
+                (_, ResourceLoaderSourceType::All) => {
                     let (dep_check_builder, dep_check) = DependencyCheck::new();
                     match entry.start_update(first_hash.cloned(), cache, update_lock.clone(), dep_check) {
                         UpdateResult::Started(()) => {
@@ -2255,50 +2258,95 @@ mod tests {
     }
 
     #[rstest]
-    #[case::all(
+    #[case::first_found_all(
+        TestResLoader::new("key"),
         ..,
-        "value_0",
+        "a",
     )]
-    #[case::exact(
+    #[case::all_all(
+        TestResLoader::new_all("key"),
+        ..,
+        "abc",
+    )]
+    #[case::first_found_exact(
+        TestResLoader::new("key"),
         ResourceIdChain::new("source-1"),
-        "value_1",
+        "b",
     )]
-    #[case::less_than(
+    #[case::all_exact(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1"),
+        "b",
+    )]
+    #[case::first_found_less_than(
+        TestResLoader::new("key"),
         ..ResourceIdChain::new("source-1"),
-        "value_0",
+        "a",
     )]
-    #[case::less_than_equal_to(
+    #[case::all_less_than(
+        TestResLoader::new_all("key"),
+        ..ResourceIdChain::new("source-1"),
+        "a",
+    )]
+    #[case::first_found_less_than_equal_to(
+        TestResLoader::new("key"),
         ..=ResourceIdChain::new("source-1"),
-        "value_0",
+        "a",
     )]
-    #[case::greater_than(
+    #[case::all_less_than_equal_to(
+        TestResLoader::new_all("key"),
+        ..=ResourceIdChain::new("source-1"),
+        "ab",
+    )]
+    #[case::first_found_greater_than(
+        TestResLoader::new("key"),
         (Bound::Excluded(ResourceIdChain::new("source-1")), Bound::Unbounded),
-        "value_2",
+        "c",
     )]
-    #[case::greater_than_equal_to(
+    #[case::all_greater_than(
+        TestResLoader::new_all("key"),
+        (Bound::Excluded(ResourceIdChain::new("source-1")), Bound::Unbounded),
+        "c",
+    )]
+    #[case::first_found_greater_than_equal_to(
+        TestResLoader::new("key"),
         ResourceIdChain::new("source-1")..,
-        "value_1",
+        "b",
     )]
-    #[case::double_bounded(
+    #[case::all_greater_than_equal_to(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1")..,
+        "bc",
+    )]
+    #[case::first_found_double_bounded(
+        TestResLoader::new("key"),
         ResourceIdChain::new("source-1")..=ResourceIdChain::new("source-2"),
-        "value_1",
+        "b",
+    )]
+    #[case::all_double_bounded(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1")..=ResourceIdChain::new("source-2"),
+        "bc",
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_load_selection(
         test_resource_ctx: TestResourceContext<3>,
+        #[case] loader: TestResLoader,
         #[case] selection: impl Into<ResourceIdSelection>,
         #[case] expected_value: impl Into<String>,
     ) {
-        test_resource_ctx.data_maps[0].lock().insert("key", b"value_0", "h_value_0");
-        test_resource_ctx.data_maps[1].lock().insert("key", b"value_1", "h_value_1");
-        test_resource_ctx.data_maps[2].lock().insert("key", b"value_2", "h_value_2");
+        let id = loader.expected_id();
+
+        test_resource_ctx.data_maps[0].lock().insert(id, b"a", "h_a");
+        test_resource_ctx.data_maps[1].lock().insert(id, b"b", "h_b");
+        test_resource_ctx.data_maps[2].lock().insert(id, b"c", "h_c");
         for data_map in &test_resource_ctx.data_maps {
-            data_map.assert_watch("key", false);
+            data_map.assert_watch(id, false);
         }
 
         let value = test_resource_ctx.manager.get_with_loader_config(
-            "key",
-            TestResLoader::new("key"),
+            id,
+            loader,
             LoadConfigOptions {
                 selection: Some(selection.into()),
                 ..Default::default()
@@ -2308,7 +2356,7 @@ mod tests {
         assert_eq!(*value.read(), expected_value.into());
 
         for data_map in &test_resource_ctx.data_maps {
-            data_map.assert_watch("key", true);
+            data_map.assert_watch(id, true);
         }
     }
 
@@ -2529,12 +2577,6 @@ mod tests {
         }
 
         // Drop any held resources and check again
-        /*let wait_drops = values.iter()
-            .filter_map(|value| {
-                let value = value.as_ref()?;
-                Some(value.key().to_box())
-            })
-            .collect::<Vec<_>>();*/
         drop(values);
         timeout(async {
             for key in wait_drops {
@@ -2542,6 +2584,152 @@ mod tests {
             }
         }, Duration::from_millis(500)).await;
         assert_eq!(&*test_resource_ctx.manager.dependencies.read(), &DependencyGraph::builder().build());
+    }
+
+    #[rstest]
+    #[case::single_all(
+        [
+            (0, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("b", &StringLoader)]
+                )
+                .build()),
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("c", &StringLoader)]
+                )
+                .build()),
+            (2, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("d", &StringLoader)]
+                )
+                .build()),
+        ],
+        [
+            (1, TestDataEntry::new("b", b"vB", "h_vB")),
+            (1, TestDataEntry::new("c", b"vC", "h_vC")),
+            (2, TestDataEntry::new("d", b"vD", "h_vD")),
+        ],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", ref_loader!(ARef:StringLoader)),
+            expected: ExpectedLoadResult::Ok(ExpectedResourceRef::new(vec![
+                "vB", "vC", "vD",
+            ])),
+        }],
+        [
+            (res_key("a", &ref_loader!(ARef:StringLoader)), 1),
+            (res_key("b", &StringLoader), 1),
+            (res_key("c", &StringLoader), 1),
+            (res_key("d", &StringLoader), 1),
+        ],
+        [
+            (0, "a", 1), (1, "a", 1), (2, "a", 1),
+            (1, "b", 1),
+            (1, "c", 1),
+            (2, "d", 1),
+        ],
+    )]
+    #[case::complex_all(
+        [
+            (0, DependencyGraph::builder()
+                .add(
+                    res_key("a", &TestAllResChainLoader),
+                    [
+                        res_key("b1", &TestAllResChainLoader),
+                        res_key("b3", &TestAllResChainLoader)
+                    ]
+                )
+                .build()),
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &TestAllResChainLoader),
+                    [res_key("b2", &TestAllResChainLoader)]
+                )
+                .add(
+                    res_key("b2", &TestAllResChainLoader),
+                    [res_key("c", &TestAllResChainLoader)]
+                )
+                .build()),
+            (2, DependencyGraph::builder()
+                .add(
+                    res_key("b1", &TestAllResChainLoader),
+                    [res_key("d", &TestAllResChainLoader)]
+                )
+                .add(
+                    res_key("b3", &TestAllResChainLoader),
+                    [res_key("d", &TestAllResChainLoader)]
+                )
+                .build()),
+        ],
+        [
+            (2, TestDataEntry::new("c", b"vC", "h_vC")),
+            (0, TestDataEntry::new("d", b"vD", "h_vD")),
+        ],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", TestAllResChainLoader),
+            expected: ExpectedLoadResult::Ok(vec![
+                "a:b1:d:vD",
+                "a:b3:d:vD",
+                "a:b2:c:vC",
+            ]),
+        }],
+        [
+            (res_key("a", &TestAllResChainLoader), 1),
+            (res_key("b1", &TestAllResChainLoader), 1),
+            (res_key("b2", &TestAllResChainLoader), 1),
+            (res_key("b3", &TestAllResChainLoader), 1),
+            (res_key("c", &TestAllResChainLoader), 1),
+            (res_key("d", &TestAllResChainLoader), 1),
+        ],
+        [
+            (0, "a", 1), (1, "a", 1),
+            (2, "b1", 1),
+            (1, "b2", 1),
+            (2, "b3", 1),
+            (2, "c", 1),
+            (0, "d", 1),
+        ],
+    )]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_load_dependencies_multi_source<L, A>(
+        test_resource_ctx: TestResourceContext<3>,
+        #[case] dependency_graphs: impl IntoIterator<Item=(usize, DependencyGraph)>,
+        #[case] data_entries: impl IntoIterator<Item=(usize, TestDataEntry)>,
+        #[case] expected_entries: impl IntoIterator<Item=ExpectedLoadInfo<L, A>>,
+        #[case] expected_load_counts: impl IntoIterator<Item=(BoxedResKey, usize)>,
+        #[case] expected_data_load_counts: impl IntoIterator<Item=(usize, impl Into<ResourceId>, usize)>,
+    )
+    where
+        L: ResourceLoader,
+        L::Output: Debug + Sized,
+        A: Debug + PartialEq<L::Output>,
+    {
+        for (idx, dependency_graph) in dependency_graphs {
+            setup_dependency_data(&test_resource_ctx.data_maps[idx], &dependency_graph);
+        }
+        for (idx, entry) in data_entries {
+            let mut data_map = test_resource_ctx.data_maps[idx].lock();
+            data_map.insert(entry.id, entry.data, entry.hash);
+        }
+
+        let mut values = Vec::new();
+        for entry in expected_entries.into_iter() {
+            let result = test_resource_ctx.manager.get_with_loader(
+                entry.load_info.id,
+                entry.load_info.loader,
+            ).await;
+            values.push(entry.expected.assert_matches(result));
+        }
+
+        for (key, expected_count) in expected_load_counts.into_iter() {
+            test_resource_ctx.manager.test_ctx().sync_load.assert_count(&key, expected_count);
+        }
+        for (idx, id, expected_count) in expected_data_load_counts.into_iter() {
+            test_resource_ctx.data_maps[idx].assert_load_count(id, expected_count);
+        }
     }
 
     #[derive(Default)]
