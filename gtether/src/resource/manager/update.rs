@@ -1,4 +1,4 @@
-use crate::resource::manager::dependency::{DependencyCheckBuilder, DependencyGraph};
+use crate::resource::manager::dependency::{DependencyCheckBuilder, DependencyGraph, DependencyType};
 use crate::resource::manager::load::{Cache, UpdateResult};
 use crate::resource::watcher::ResourceWatcherSingleChannelReceiver;
 
@@ -214,7 +214,10 @@ impl UpdateManagerThread {
                     let keys = dependency_builders.keys().cloned().collect::<Vec<_>>();
                     for key in keys {
                         if let Some(node) = dependency_graph.get(&key) {
-                            'nodes: for parent in node.dependents().recursive() {
+                            let nodes = node.dependents()
+                                .recursive()
+                                .until(|_, dep_type| dep_type <= DependencyType::Relaxed);
+                            'nodes: for (parent, dep_type) in nodes {
                                 let p_k = parent.key();
                                 if !dependency_builders.contains_key(p_k) {
                                     let group_lock = match cache_entries.group(p_k.id()) {
@@ -223,7 +226,13 @@ impl UpdateManagerThread {
                                     };
                                     let mut group = group_lock.write();
 
-                                    match group.start_dependent_update(p_k, &update_lock, &self.cache) {
+                                    let result = group.start_dependent_update(
+                                        p_k,
+                                        &update_lock,
+                                        dep_type,
+                                        &self.cache,
+                                    );
+                                    match result {
                                         UpdateResult::Started(builder) => {
                                             dependency_builders.insert(p_k.to_box(), builder);
                                         },
@@ -285,7 +294,6 @@ impl UpdateManagerThread {
 
 #[cfg(test)]
 mod tests {
-    use ahash::HashSet;
     use macro_rules_attribute::apply;
     use rstest::rstest;
     use smol_macros::test as smol_test;
@@ -294,10 +302,10 @@ mod tests {
     use std::time::Duration;
     use test_log::test as test_log;
 
-    use crate::resource::id::{ResourceId, ResourceIdChain, ResourceIdSelection};
-    use crate::resource::manager::dependency::DependencyGraph;
-    use crate::resource::manager::tests::prelude::*;
     use crate::resource::{BoxedResKey, IdentityLoader, ResourceLoader, res_key};
+    use crate::resource::id::{ResourceId, ResourceIdChain, ResourceIdSelection};
+    use crate::resource::manager::dependency::{DependencyGraph, DependencyType};
+    use crate::resource::manager::tests::prelude::*;
     use crate::resource::manager::LoadConfigOptions;
 
     #[rstest]
@@ -681,6 +689,7 @@ mod tests {
         }],
         [res_key("b", &TestResChainLoader)],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("b", b"new_value", "h_new_value"))]),
+        [res_key("a", &TestResChainLoader)],
         [vec!["a:b:new_value"]],
         [
             (res_key("a", &TestResChainLoader), 1..=1),
@@ -702,6 +711,7 @@ mod tests {
         }],
         [res_key("b", &TestResChainLoader)],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("a", b"c", "h_new_a_dep"))]),
+        [res_key("a", &TestResChainLoader)],
         [vec!["a:c:other_value"]],
         [
             (res_key("a", &TestResChainLoader), 1..=1),
@@ -728,6 +738,7 @@ mod tests {
             res_key("c", &TestResChainLoader)
         ],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_value"))]),
+        [res_key("a", &TestResChainLoader)],
         [vec!["a:b:c:new_value"]],
         [
             (res_key("a", &TestResChainLoader), 1..=1),
@@ -749,15 +760,16 @@ mod tests {
         }],
         [],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("b", b"new_value", "h_new_value"))]),
+        [res_key("b", &TestResLoader::new("b"))],
         [ExpectedResourceRef::new(vec!["new_value"])],
         [
-            (res_key("a", &ref_loader!(VRef("b"):TestResLoader::new("b"))), 1..=1),
+            (res_key("a", &ref_loader!(VRef("b"):TestResLoader::new("b"))), 0..=0),
             (res_key("b", &TestResLoader::new("b")), 1..=1),
         ],
         [("a", 0), ("b", 2)],
         DependencyGraph::builder()
             .add(res_key("a", &ref_loader!(VRef("b"):TestResLoader::new("b"))), [
-                res_key("b", &TestResLoader::new("b"))
+                (res_key("b", &TestResLoader::new("b")), DependencyType::Relaxed),
             ])
             .build(),
     )]
@@ -814,6 +826,10 @@ mod tests {
             Update::Insert(TestDataEntry::new("c2", b"new_value2", "h_new_c2")),
             Update::Insert(TestDataEntry::new("c3", b"new_value3", "h_new_c3")),
         ]),
+        [
+            res_key("a1", &TestResChainLoader),
+            res_key("a2", &TestResChainLoader),
+        ],
         [
             vec!["a1:b1:c1:value1", "a1:b1:c2:new_value2"],
             vec![
@@ -877,6 +893,7 @@ mod tests {
             res_key("c", &TestResChainLoader),
         ],
         BulkUpdate::new(0, [Update::Insert(TestDataEntry::new("c", b"new_value", "h_new_c"))]),
+        [res_key("a", &TestResChainLoader)],
         [vec![
             "a:b1:c:new_value",
             "a:b2:c:new_value",
@@ -910,6 +927,7 @@ mod tests {
         #[case] initial_entries: impl IntoIterator<Item=ExpectedLoadInfo<L, A>>,
         #[case] wait_drops: impl IntoIterator<Item=BoxedResKey>,
         #[case] update: BulkUpdate,
+        #[case] wait_updates: impl IntoIterator<Item=BoxedResKey>,
         #[case] expected_values: impl IntoIterator<Item=A>,
         #[case] expected_load_counts: impl IntoIterator<Item=(BoxedResKey, impl RangeBounds<usize> + Debug)>,
         #[case] expected_data_load_counts: impl IntoIterator<Item=(impl Into<ResourceId>, usize)>,
@@ -929,9 +947,7 @@ mod tests {
         }
 
         let mut values = Vec::new();
-        let mut wait_keys = HashSet::default();
         for entry in initial_entries.into_iter() {
-            wait_keys.insert(entry.load_info.key());
             let result = test_resource_ctx.manager.get_with_loader(
                 entry.load_info.id,
                 entry.load_info.loader,
@@ -953,8 +969,8 @@ mod tests {
 
         timeout(async {
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
-            for key in &wait_keys {
-                test_resource_ctx.manager.test_ctx().sync_update.wait_count(key, 1).await;
+            for key in wait_updates {
+                test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, 1).await;
             }
         }, Duration::from_millis(500)).await;
 

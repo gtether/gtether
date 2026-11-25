@@ -17,7 +17,7 @@ use std::task::{Context, Poll, Waker, ready};
 use tracing::{Instrument, debug, info_span, trace, warn};
 
 use crate::resource::id::ResourceId;
-use crate::resource::manager::dependency::{DependencyCheck, DependencyCheckBuilder, DependencyCheckReceiver, DependencyGraph, DependencyGraphLayer};
+use crate::resource::manager::dependency::{DependencyCheck, DependencyCheckBuilder, DependencyCheckReceiver, DependencyGraph, DependencyGraphLayer, DependencyType};
 use crate::resource::manager::source::Sources;
 use crate::resource::manager::task::{ManagerExecutor, TaskPriority};
 use crate::resource::manager::update::UpdateLock;
@@ -155,8 +155,8 @@ impl ResourceLoadContext {
     /// Note that [`get()`](Self::get)/[`get_with_loader()`](Self::get_with_loader) automatically
     /// mark the loaded Resource as a dependency if it succeeds in loading.
     #[inline]
-    pub fn add_dependency(&self, key: impl AsRef<dyn ResKey>) {
-        self.dependencies.write().insert(key.as_ref().to_box());
+    pub fn add_dependency(&self, key: impl AsRef<dyn ResKey>, dep_type: DependencyType) {
+        self.dependencies.write().insert(key.as_ref().to_box(), dep_type);
     }
 
     #[inline]
@@ -266,6 +266,8 @@ impl ResourceLoadContext {
             config.selection &= selection;
         }
 
+        let dep_type = load_config.dependency_type.unwrap_or_default();
+
         let load_params = ResourceLoadParams {
             loader: Arc::new(loader),
             config,
@@ -284,6 +286,7 @@ impl ResourceLoadContext {
                 id,
                 self.cache.clone(),
                 load_params,
+                dep_type,
                 self,
             )
         } else {
@@ -291,7 +294,14 @@ impl ResourceLoadContext {
                 id,
                 load_params.clone(),
             );
-            ResourceFuture::with_context(future, id, self.cache.clone(), load_params, self)
+            ResourceFuture::with_context(
+                future,
+                id,
+                self.cache.clone(),
+                load_params,
+                dep_type,
+                self,
+            )
         }
     }
 }
@@ -937,6 +947,7 @@ enum CacheEntryTypedInner<L: ?Sized + ResourceLoader> {
     Updating {
         weak: Weak<Resource<L::Output>>,
         task: ManagerUpdateTask,
+        dep_type: Option<DependencyType>,
         wakers: Arc<MultiWaker>,
     }
 }
@@ -1049,8 +1060,9 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
             CacheEntryTypedInner::Error(error) =>
                 Poll::Ready(EntryGetResult::Err(error.clone())),
             CacheEntryTypedInner::Updating {
-                weak: _weak,
+                weak,
                 task,
+                dep_type,
                 wakers,
             } => {
                 if let Some(new_waker) = new_waker {
@@ -1065,13 +1077,16 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
                         unreachable!("update task should be replaced before completing")
                     },
                     Poll::Pending => {
-                        // TODO: allow yielding the resource here depending on load config
-                        Poll::Pending
-                        /*match weak.upgrade() {
-                            Some(resource)
-                                => Poll::Ready(EntryGetResult::Ok(resource)),
-                            None => Poll::Pending,
-                        }*/
+                        match dep_type {
+                            None | Some(DependencyType::Strict) => Poll::Pending,
+                            Some(DependencyType::Relaxed | DependencyType::RelaxedTrigger) => {
+                                match weak.upgrade() {
+                                    Some(resource)
+                                        => Poll::Ready(EntryGetResult::Ok(resource)),
+                                    None => Poll::Pending,
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1101,6 +1116,7 @@ pub trait CacheEntry: Send + Sync + 'static {
         cache: &Arc<Cache>,
         update_lock: Arc<UpdateLock>,
         dep_check: DependencyCheck,
+        dep_type: Option<DependencyType>,
     ) -> UpdateResult<()>;
 }
 
@@ -1111,6 +1127,7 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
         cache: &Arc<Cache>,
         update_lock: Arc<UpdateLock>,
         dep_check: DependencyCheck,
+        dep_type: Option<DependencyType>,
     ) -> UpdateResult<()> {
         // Use an empty "Value" as a placeholder
         let mut inner = CacheEntryTypedInner::Value { weak: Weak::default() };
@@ -1139,7 +1156,7 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
                 update_lock.sync.update.mark_attempt(res_key(self.id, &*self.loader));
                 return UpdateResult::Cleanup
             },
-            CacheEntryTypedInner::Updating { weak, task, wakers }
+            CacheEntryTypedInner::Updating { weak, task, wakers, .. }
                 => (weak, Some(task), wakers),
         };
 
@@ -1181,6 +1198,7 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
         self.inner = CacheEntryTypedInner::Updating {
             weak,
             task,
+            dep_type,
             wakers
         };
 
@@ -1236,6 +1254,7 @@ pub trait CacheSubGroup: Any + Send + Sync + 'static {
         key: &dyn ResKey,
         cache: &Arc<Cache>,
         update_lock: &Arc<UpdateLock>,
+        dep_type: DependencyType,
     ) -> UpdateResult<DependencyCheckBuilder>;
 
     fn try_drop_entry(
@@ -1272,7 +1291,14 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
                 (CacheGroupUpdateType::All, ResourceLoaderSourceType::FirstFound) |
                 (_, ResourceLoaderSourceType::All) => {
                     let (dep_check_builder, dep_check) = DependencyCheck::new();
-                    match entry.start_update(first_hash.cloned(), cache, update_lock.clone(), dep_check) {
+                    let result = entry.start_update(
+                        first_hash.cloned(),
+                        cache,
+                        update_lock.clone(),
+                        dep_check,
+                        None,
+                    );
+                    match result {
                         UpdateResult::Started(()) => {
                             let key = res_key(entry.id, &*entry.loader);
                             trace!(?key, "Starting resource update");
@@ -1309,6 +1335,7 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
         key: &dyn ResKey,
         cache: &Arc<Cache>,
         update_lock: &Arc<UpdateLock>,
+        dep_type: DependencyType,
     ) -> UpdateResult<DependencyCheckBuilder> {
         let t_key = match key.try_key::<L>() {
             Some(k) => k,
@@ -1320,7 +1347,14 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
         };
 
         let (dep_check_builder, dep_check) = DependencyCheck::new();
-        match entry.start_update(None, cache, update_lock.clone(), dep_check) {
+        let result = entry.start_update(
+            None,
+            cache,
+            update_lock.clone(),
+            dep_check,
+            Some(dep_type),
+        );
+        match result {
             UpdateResult::Started(()) => {
                 trace!(?key, "Starting dependent resource update");
                 UpdateResult::Started(dep_check_builder)
@@ -1520,11 +1554,12 @@ impl CacheGroup {
         &mut self,
         key: &dyn ResKey,
         update_lock: &Arc<UpdateLock>,
+        dep_type: DependencyType,
         cache: &Arc<Cache>,
     ) -> UpdateResult<DependencyCheckBuilder> {
         let loader_type = key.loader_type();
         if let Some(sub_group) = self.sub_groups.get_mut(&loader_type) {
-            match sub_group.start_dependent_update(key, cache, update_lock) {
+            match sub_group.start_dependent_update(key, cache, update_lock, dep_type) {
                 UpdateResult::Cleanup => {
                     self.sub_groups.remove(&loader_type);
                     if self.sub_groups.is_empty() {
@@ -1882,7 +1917,7 @@ impl Cache {
                     continue
                 }
 
-                for dependency in dep_node.dependencies() {
+                for (dependency, _) in dep_node.dependencies() {
                     let dep_key = dependency.key();
                     if !checked.contains(dep_key) {
                         queue.insert(dep_key.to_box());
@@ -2365,7 +2400,7 @@ mod tests {
         true, DependencyGraph::builder()
             .add(
                 res_key("a", &ref_loader!(():TestResLoader::new("b"))),
-                [res_key("b", &TestResLoader::new("b"))]
+                [(res_key("b", &TestResLoader::new("b")), DependencyType::Relaxed)]
             )
             .build(),
         [TestDataEntry::new("b", b"value", "h_value")],
@@ -2384,7 +2419,7 @@ mod tests {
         false, DependencyGraph::builder()
             .add(
                 res_key("a", &ref_loader!(VRef("b"):TestResLoader::new("b"))),
-                [res_key("b", &TestResLoader::new("b"))]
+                [(res_key("b", &TestResLoader::new("b")), DependencyType::Relaxed)]
             )
             .build(),
         [TestDataEntry::new("b", b"value", "h_value")],
@@ -2403,11 +2438,11 @@ mod tests {
         true, DependencyGraph::builder()
             .add(
                 res_key("a", &ref_loader!(Ref:Ref:TestResLoader::new("c"))),
-                [res_key("b", &ref_loader!(():TestResLoader::new("c")))]
+                [(res_key("b", &ref_loader!(():TestResLoader::new("c"))), DependencyType::Relaxed)]
             )
             .add(
                 res_key("b", &ref_loader!(():TestResLoader::new("c"))),
-                [res_key("c", &TestResLoader::new("c"))]
+                [(res_key("c", &TestResLoader::new("c")), DependencyType::Relaxed)]
             )
             .build(),
         [TestDataEntry::new("c", b"value", "h_value")],
@@ -2433,29 +2468,29 @@ mod tests {
             .add(
                 res_key("a1", &ref_loader!(():():StringLoader)),
                 [
-                    res_key("b1", &ref_loader!(():StringLoader)),
-                    res_key("b2", &ref_loader!(():StringLoader)),
+                    (res_key("b1", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
+                    (res_key("b2", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
                 ],
             )
             .add(
                 res_key("a2", &ref_loader!(():():StringLoader)),
                 [
-                    res_key("b1", &ref_loader!(():StringLoader)),
-                    res_key("b2", &ref_loader!(():StringLoader)),
+                    (res_key("b1", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
+                    (res_key("b2", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
                 ],
             )
             .add(
                 res_key("b1", &ref_loader!(():StringLoader)),
                 [
-                    res_key("c1", &StringLoader),
-                    res_key("c2", &StringLoader),
+                    (res_key("c1", &StringLoader), DependencyType::Relaxed),
+                    (res_key("c2", &StringLoader), DependencyType::Relaxed),
                 ],
             )
             .add(
                 res_key("b2", &ref_loader!(():StringLoader)),
                 [
-                    res_key("c2", &StringLoader),
-                    res_key("c3", &StringLoader),
+                    (res_key("c2", &StringLoader), DependencyType::Relaxed),
+                    (res_key("c3", &StringLoader), DependencyType::Relaxed),
                 ],
             )
             .build(),
@@ -2583,7 +2618,7 @@ mod tests {
                 test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, 1).await;
             }
         }, Duration::from_millis(500)).await;
-        assert_eq!(&*test_resource_ctx.manager.dependencies.read(), &DependencyGraph::builder().build());
+        assert_eq!(&*test_resource_ctx.manager.dependencies.read(), &DependencyGraph::default());
     }
 
     #[rstest]

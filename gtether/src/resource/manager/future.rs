@@ -33,6 +33,7 @@ use crate::resource::id::ResourceId;
 use crate::resource::manager::load::{Cache, ResourceLoadParams};
 use crate::resource::manager::{ResourceLoadContext, ResourceLoadFuture};
 use crate::resource::{ResourceDefaultLoader, ResourceLoadError, ResourceLoadResult, ResourceLoader, ResourceLoaderDefault};
+use crate::resource::manager::dependency::DependencyType;
 
 /// Condition for when to retry a load using other adapters.
 ///
@@ -99,6 +100,11 @@ pub struct ResourceFutureMetadata {
 
 pub type ResourceFutureBoxed<'ctx, BaseLoader> = ResourceFuture<'ctx, Box<dyn ResourceFutureAdapter<BaseLoader=BaseLoader> + Unpin>>;
 
+struct SubLoadContext<'ctx> {
+    dep_type: DependencyType,
+    ctx: &'ctx ResourceLoadContext,
+}
+
 /// Future for retrieving results when loading a [Resource][res].
 ///
 /// Two (or more) futures can be created that refer to the same load task / cached [Resource][res],
@@ -123,7 +129,7 @@ pub struct ResourceFuture<'ctx, A: ResourceFutureAdapter> {
     metadata: ResourceFutureMetadata,
     load_params: ResourceLoadParams<A::BaseLoader>,
     #[educe(Debug(ignore))]
-    ctx: Option<&'ctx ResourceLoadContext>,
+    ctx: Option<SubLoadContext<'ctx>>,
 }
 
 impl<A: ResourceFutureAdapter> ResourceFuture<'static, A> {
@@ -151,6 +157,7 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
         primary_id: ResourceId,
         cache: Arc<Cache>,
         load_params: ResourceLoadParams<A::BaseLoader>,
+        dep_type: DependencyType,
         ctx: &'ctx ResourceLoadContext,
     ) -> Self {
         Self {
@@ -160,7 +167,10 @@ impl<'ctx, A: ResourceFutureAdapter> ResourceFuture<'ctx, A> {
                 cache,
             },
             load_params,
-            ctx: Some(ctx),
+            ctx: Some(SubLoadContext {
+                dep_type,
+                ctx,
+            }),
         }
     }
 
@@ -583,8 +593,8 @@ impl<'ctx, A: ResourceFutureAdapter> Future for ResourceFuture<'ctx, A> {
         let result = ready!(this.adapter.poll(cx, &this.metadata));
 
         if let Ok(resource) = &result && let Some(ctx) = this.ctx {
-            ctx.add_dependency(resource.key());
-            ctx.cache_resource(resource.clone());
+            ctx.ctx.add_dependency(resource.key(), ctx.dep_type);
+            ctx.ctx.cache_resource(resource.clone());
         }
 
         Poll::Ready(result)

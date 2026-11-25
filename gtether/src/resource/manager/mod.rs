@@ -155,7 +155,7 @@ use std::sync::Arc;
 
 use crate::NonExhaustive;
 use crate::resource::id::{ResourceId, ResourceIdSelection};
-use crate::resource::manager::dependency::DependencyGraph;
+use crate::resource::manager::dependency::{DependencyGraph, DependencyType};
 use crate::resource::manager::future::GetOrLoad;
 use crate::resource::manager::load::{Cache, ResourceLoadOperation, ResourceLoadParams};
 use crate::resource::manager::source::Sources;
@@ -203,6 +203,14 @@ pub struct LoadConfigOptions {
     ///
     /// Defaults to all sources, narrowed by the parent selection in a sub-load.
     pub selection: Option<ResourceIdSelection>,
+
+    /// Strictness of the dependency relation.
+    ///
+    /// Only applicable when loading from within an existing load context. This parameter is ignored
+    /// when performing a top-level load from [ResourceManager].
+    ///
+    /// Defaults to [DependencyType::Strict].
+    pub dependency_type: Option<DependencyType>,
 
     _ne: NonExhaustive,
 }
@@ -1014,7 +1022,14 @@ pub mod tests {
             }
 
             let futs = ids.split(':')
-                .map(|id| ctx.get_with_loader(id, self.loader.clone()))
+                .map(|id| ctx.get_with_loader_config(
+                    id,
+                    self.loader.clone(),
+                    LoadConfigOptions {
+                        dependency_type: Some(DependencyType::Relaxed),
+                        ..Default::default()
+                    }
+                ))
                 .collect::<Vec<_>>();
             let mut resources = Vec::with_capacity(futs.len());
             for fut in futs {
@@ -1133,7 +1148,16 @@ pub mod tests {
         ) -> Result<Box<Self::Output>, ResourceLoadError> {
             let futs = self.ids.iter()
                 .cloned()
-                .map(|id| ctx.get_with_loader(id, self.loader.clone()))
+                .map(|id| {
+                    ctx.get_with_loader_config(
+                        id,
+                        self.loader.clone(),
+                        LoadConfigOptions {
+                            dependency_type: Some(DependencyType::Relaxed),
+                            ..Default::default()
+                        },
+                    )
+                })
                 .collect::<Vec<_>>();
             let mut resources = Vec::with_capacity(futs.len());
             for fut in futs {
@@ -1707,7 +1731,7 @@ pub mod tests {
 
         for node in dependency_graph.iter() {
             let dep_str = node.dependencies()
-                .map(|n| n.key().id())
+                .map(|(n, _)| n.key().id())
                 .sorted()
                 .join(":");
             data_map.insert(node.key().id(), dep_str.as_bytes(), format!("h_{}", node.key().id()));
