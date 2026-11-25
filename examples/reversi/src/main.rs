@@ -2,19 +2,19 @@
 
 extern crate nalgebra_glm as glm;
 
+use gtether::EngineBuilder;
 use gtether::console::log::ConsoleLogLayer;
 use gtether::gui::window::winit::WinitDriver;
 use gtether::net::gns::GnsSubsystem;
 use gtether::resource::manager::ResourceManager;
 use gtether::resource::source::constant::ConstantResourceSource;
 use gtether::worker::WorkerPool;
-use gtether::EngineBuilder;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
 use crate::client::ReversiClient;
 
@@ -47,13 +47,13 @@ fn main() {
         .init();
 
     let resources = ResourceManager::builder()
-        .source(ConstantResourceSource::builder()
+        .source("builtin", ConstantResourceSource::builder()
             .resource("console_font", include_bytes!("../assets/RobotoMono/RobotoMono-VariableFont_wght.ttf"))
             .resource("tile.obj", include_bytes!("../assets/tile.obj"))
             .resource("piece.obj", include_bytes!("../assets/piece.obj"))
             .build())
         .worker_config((), &workers)
-        .build();
+        .build().unwrap();
 
     EngineBuilder::new()
         .app(app)

@@ -1,6 +1,6 @@
 use bitcode::{Decode, Encode};
-use gtether::gui::input::{ElementState, InputDelegate, InputDelegateEvent, InputDelegateJoinHandle, MouseButton};
 use gtether::event::{Event, EventHandler};
+use gtether::gui::input::{ElementState, InputDelegate, InputDelegateEvent, InputDelegateJoinHandle, MouseButton};
 use gtether::net::gns::GnsClientDriver;
 use gtether::net::message::MessageHandler;
 use gtether::net::message::{Message, MessageBody};
@@ -8,9 +8,8 @@ use gtether::net::{Connection, Networking};
 use gtether::render::descriptor_set::EngineDescriptorSet;
 use gtether::render::font::compositor::FontCompositor;
 use gtether::render::font::layout::{LayoutAlignment, LayoutHorizontalAlignment, LayoutVerticalAlignment, TextLayout, TextLayoutCreateInfo};
-use gtether::render::font::sheet::{FontSheet, FontSheetRenderer, UnicodeFontSheetMap};
+use gtether::render::font::sheet::{FontSheet, FontSheetRenderer};
 use gtether::render::font::size::{FontSize, FontSizer};
-use gtether::render::font::Font;
 use gtether::render::model::{Model, ModelVertexNormal};
 use gtether::render::pipeline::{EngineGraphicsPipeline, VKGraphicsPipelineSource, ViewportType};
 use gtether::render::render_pass::EngineRenderHandler;
@@ -25,24 +24,24 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tracing::warn;
+use vulkano::Validated;
 use vulkano::buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage, Subbuffer};
 use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
 use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter};
+use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::graphics::color_blend::{AttachmentBlend, ColorBlendAttachmentState, ColorBlendState};
 use vulkano::pipeline::graphics::depth_stencil::{DepthState, DepthStencilState};
 use vulkano::pipeline::graphics::input_assembly::InputAssemblyState;
 use vulkano::pipeline::graphics::multisample::MultisampleState;
 use vulkano::pipeline::graphics::rasterization::{CullMode, RasterizationState};
 use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition};
-use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::layout::PipelineDescriptorSetLayoutCreateInfo;
 use vulkano::pipeline::{Pipeline, PipelineBindPoint, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::render_pass::Subpass;
-use vulkano::Validated;
 
 use crate::board::controller::MessagePlay;
 use crate::board::{BoardState, GameState, Tile};
-use crate::render_util::{Camera, ModelTransform, MN, VP};
+use crate::render_util::{Camera, MN, ModelTransform, VP};
 
 #[derive(Debug, Clone)]
 pub struct TileView {
@@ -250,14 +249,14 @@ impl BoardView {
 
     pub fn bootstrap_text_renderer(
         self: &Arc<Self>,
-        font: Arc<Resource<dyn Font>>,
+        font_sheet: Arc<Resource<FontSheet>>,
     ) -> impl FnOnce(&Arc<Renderer>, &Subpass) -> BoardTextRenderer + use<> {
         let self_clone = self.clone();
         move |renderer, subpass| {
             BoardTextRenderer::new(
                 renderer,
                 subpass,
-                font,
+                font_sheet,
                 self_clone,
             )
         }
@@ -614,8 +613,6 @@ impl EventHandler<RendererStaleEvent> for BoardTextRendererLayout {
 pub struct BoardTextRenderer {
     board_view: Arc<BoardView>,
     #[allow(unused)]
-    font: Arc<Resource<dyn Font>>,
-    #[allow(unused)]
     font_sheet: Arc<Resource<FontSheet>>,
     font_compositor: FontCompositor,
     layout: Arc<BoardTextRendererLayout>,
@@ -625,16 +622,9 @@ impl BoardTextRenderer {
     fn new(
         renderer: &Arc<Renderer>,
         subpass: &Subpass,
-        font: Arc<Resource<dyn Font>>,
+        font_sheet: Arc<Resource<FontSheet>>,
         board_view: Arc<BoardView>,
     ) -> Self {
-        let font_sheet = FontSheet::from_font(
-            &font,
-            renderer.clone(),
-            64.0,
-            Arc::new(UnicodeFontSheetMap::basic_latin()),
-        ).unwrap();
-
         let font_compositor = FontCompositor::new(
             FontSheetRenderer::new(
                 renderer,
@@ -647,7 +637,6 @@ impl BoardTextRenderer {
 
         Self {
             board_view,
-            font,
             font_sheet,
             font_compositor,
             layout,

@@ -1,41 +1,35 @@
 use ahash::{HashMap, HashSet};
+use async_trait::async_trait;
 use educe::Educe;
 use futures_core::future::BoxFuture;
 use futures_util::task::AtomicWaker;
-use parking_lot::RwLock;
-use smol::future::FutureExt;
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use smol::future;
+use smol::prelude::*;
 use std::any::{Any, TypeId};
+use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
+use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
-use std::task::{ready, Context, Poll, Waker};
-use tracing::{debug, info_span, trace, warn, Instrument};
+use std::task::{Context, Poll, Waker, ready};
+use tracing::{Instrument, debug, info_span, trace, warn};
 
 use crate::resource::id::ResourceId;
-use crate::resource::manager::dependency::{DependencyGraph, DependencyGraphLayer};
+use crate::resource::manager::dependency::{DependencyCheck, DependencyCheckBuilder, DependencyCheckReceiver, DependencyGraph, DependencyGraphLayer, DependencyType};
 use crate::resource::manager::source::Sources;
 use crate::resource::manager::task::{ManagerExecutor, TaskPriority};
 use crate::resource::manager::update::UpdateLock;
-use crate::resource::manager::{GetOrLoad, ManagerTask, ResourceFuture};
-use crate::resource::source::{ResourceUpdate, SourceIndex};
-use crate::resource::{
-    res_key,
-    BoxedResKey,
-    ResKey,
-    Resource,
-    ResourceDefaultLoader,
-    ResourceLoadError,
-    ResourceLoadResult,
-    ResourceLoader,
-    ResourceLoaderSourceType,
-    ResourceMut,
-};
+use crate::resource::manager::{GetOrLoad, LoadConfig, LoadConfigOptions, ManagerTask, ResourceFuture};
+use crate::resource::source::{ResourceMetadata, ResourceUpdate};
+use crate::resource::{BoxedResKey, ResKey, Resource, ResourceDefaultLoader, ResourceDropHandler, ResourceLoadDataSet, ResourceLoadError, ResourceLoadResult, ResourceLoader, ResourceLoaderSourceType, ResourceMut, res_key};
 use crate::util::waker::MultiWaker;
 
 /// Priority for resource loading tasks.
 ///
 /// Higher priorities will be chosen first when the internal async executor picks tasks to execute.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadPriority {
     /// Load this resource as soon as possible.
     ///
@@ -76,12 +70,32 @@ impl Display for LoadPriority {
     }
 }
 
-impl From<LoadPriority> for TaskPriority {
-    #[inline]
-    fn from(value: LoadPriority) -> Self {
-        match value {
-            LoadPriority::Immediate(val) => Self::Immediate(val),
-            LoadPriority::Delayed(val) => Self::Delayed(val),
+impl PartialOrd for LoadPriority {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LoadPriority {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Immediate(a), Self::Immediate(b)) |
+            (Self::Delayed(a), Self::Delayed(b)) => {
+                a.cmp(b)
+            },
+            (Self::Immediate(_), Self::Delayed(_)) => Ordering::Greater,
+            (Self::Delayed(_), Self::Immediate(_)) => Ordering::Less,
+        }
+    }
+}
+
+impl From<(ResourceLoadOperation, LoadPriority)> for TaskPriority {
+    fn from(pair: (ResourceLoadOperation, LoadPriority)) -> Self {
+        match (pair.0, pair.1) {
+            (ResourceLoadOperation::Load, LoadPriority::Immediate(val)) => Self::Immediate(val),
+            (ResourceLoadOperation::Load, LoadPriority::Delayed(val)) => Self::Delayed(val),
+            (ResourceLoadOperation::Update, _) => Self::Update,
         }
     }
 }
@@ -98,7 +112,8 @@ pub type ResourceLoadContextCache = HashMap<Box<dyn ResKey>, Arc<dyn Any + Send 
 pub struct ResourceLoadContext {
     cache: Arc<Cache>,
     key: Box<dyn ResKey>,
-    priority: TaskPriority,
+    config: LoadConfig,
+    operation: ResourceLoadOperation,
     dependencies: RwLock<DependencyGraphLayer>,
     resource_cache: Arc<RwLock<ResourceLoadContextCache>>,
 }
@@ -107,7 +122,8 @@ impl ResourceLoadContext {
     fn new(
         cache: Arc<Cache>,
         key: impl Into<Box<dyn ResKey>>,
-        priority: TaskPriority,
+        config: LoadConfig,
+        operation: ResourceLoadOperation,
         parents: impl IntoIterator<Item=impl Into<Box<dyn ResKey>>>,
         resource_cache: Arc<RwLock<ResourceLoadContextCache>>,
     ) -> Self {
@@ -116,7 +132,8 @@ impl ResourceLoadContext {
         Self {
             cache,
             key,
-            priority,
+            config,
+            operation,
             dependencies: RwLock::new(dependencies),
             resource_cache,
         }
@@ -128,13 +145,18 @@ impl ResourceLoadContext {
         &*self.key
     }
 
+    /// The load configuration specified for the currently loading resource.
+    pub fn config(&self) -> &LoadConfig {
+        &self.config
+    }
+
     /// Mark a [Resource] as a dependency of the currently loading Resource.
     ///
     /// Note that [`get()`](Self::get)/[`get_with_loader()`](Self::get_with_loader) automatically
     /// mark the loaded Resource as a dependency if it succeeds in loading.
     #[inline]
-    pub fn add_dependency(&self, key: impl AsRef<dyn ResKey>) {
-        self.dependencies.write().insert(key.as_ref().to_box());
+    pub fn add_dependency(&self, key: impl AsRef<dyn ResKey>, dep_type: DependencyType) {
+        self.dependencies.write().insert(key.as_ref().to_box(), dep_type);
     }
 
     #[inline]
@@ -158,16 +180,18 @@ impl ResourceLoadContext {
         &self,
         future: impl Future<Output = T> + Send + 'static,
     ) -> ManagerTask<T> {
-        self.cache.executor.spawn(self.priority, future)
+        self.cache.executor.spawn(
+            TaskPriority::from((self.operation, self.config.priority)),
+            future,
+        )
     }
 
-    /// Get/load a [Resource] with a default [ResourceLoader].
+    /// Get/load a [Resource] with a default [ResourceLoader] and [LoadConfig].
     ///
     /// Creates and uses the [ResourceLoader] specified by [ResourceDefaultLoader].
     ///
-    /// Uses the same [LoadPriority] as the currently loading resource.
-    ///
     /// See also: [ResourceManager#loading]
+    #[inline]
     pub fn get<T>(
         &self,
         id: impl Into<ResourceId>,
@@ -175,18 +199,49 @@ impl ResourceLoadContext {
     where
         T: ?Sized + ResourceDefaultLoader,
     {
-        self.get_with_loader(id, T::default_loader())
+        self.get_with_config::<T>(id, LoadConfigOptions::default())
     }
 
-    /// Get/load a [Resource].
+    /// Get/load a [Resource] with a default [ResourceLoader].
     ///
-    /// Uses the same [LoadPriority] as the currently loading resource.
+    /// Creates and uses the [ResourceLoader] specified by [ResourceDefaultLoader].
+    ///
+    /// /// See also: [ResourceManager#loading]
+    #[inline]
+    pub fn get_with_config<T>(
+        &self,
+        id: impl Into<ResourceId>,
+        load_config: LoadConfigOptions,
+    ) -> ResourceFuture<'_, GetOrLoad<T::Loader>>
+    where
+        T: ?Sized + ResourceDefaultLoader,
+    {
+        self.get_with_loader_config(id, T::default_loader(), load_config)
+    }
+
+    /// Get/load a [Resource] with a default [LoadConfig].
     ///
     /// See also: [ResourceManager#loading]
+    #[inline]
     pub fn get_with_loader<L>(
         &self,
         id: impl Into<ResourceId>,
         loader: L,
+    ) -> ResourceFuture<'_, GetOrLoad<L>>
+    where
+        L: ResourceLoader,
+    {
+        self.get_with_loader_config(id, loader, LoadConfigOptions::default())
+    }
+
+    /// Get/load a [Resource].
+    ///
+    /// See also: [ResourceManager#loading]
+    pub fn get_with_loader_config<L>(
+        &self,
+        id: impl Into<ResourceId>,
+        loader: L,
+        load_config: LoadConfigOptions,
     ) -> ResourceFuture<'_, GetOrLoad<L>>
     where
         L: ResourceLoader,
@@ -201,9 +256,21 @@ impl ResourceLoadContext {
                 .collect()
         };
 
+        let mut config = self.config.clone();
+        if let Some(priority) = load_config.priority {
+            if priority < config.priority {
+                config.priority = priority;
+            }
+        }
+        if let Some(selection) = load_config.selection {
+            config.selection &= selection;
+        }
+
+        let dep_type = load_config.dependency_type.unwrap_or_default();
+
         let load_params = ResourceLoadParams {
             loader: Arc::new(loader),
-            priority: self.priority,
+            config,
             parents: parents.clone(),
             resource_cache: self.resource_cache.clone(),
             operation: ResourceLoadOperation::Load,
@@ -219,6 +286,7 @@ impl ResourceLoadContext {
                 id,
                 self.cache.clone(),
                 load_params,
+                dep_type,
                 self,
             )
         } else {
@@ -226,7 +294,14 @@ impl ResourceLoadContext {
                 id,
                 load_params.clone(),
             );
-            ResourceFuture::with_context(future, id, self.cache.clone(), load_params, self)
+            ResourceFuture::with_context(
+                future,
+                id,
+                self.cache.clone(),
+                load_params,
+                dep_type,
+                self,
+            )
         }
     }
 }
@@ -236,7 +311,7 @@ impl ResourceLoadContext {
 pub struct ResourceLoadParams<L: ?Sized> {
     #[educe(Debug(ignore))]
     pub loader: Arc<L>,
-    pub priority: TaskPriority,
+    pub config: LoadConfig,
     pub parents: HashSet<Box<dyn ResKey>>,
     #[educe(Debug(ignore))]
     pub resource_cache: Arc<RwLock<ResourceLoadContextCache>>,
@@ -251,7 +326,7 @@ impl<L: ?Sized> ResourceLoadParams<L> {
     ) -> ResourceLoadParams<L2> {
         ResourceLoadParams {
             loader,
-            priority: self.priority,
+            config: self.config,
             parents: self.parents,
             resource_cache: self.resource_cache,
             operation: self.operation,
@@ -265,86 +340,292 @@ pub enum ResourceLoadOperation {
     Update,
 }
 
-pub type ManagerLoadTask<T> = ManagerTask<Result<ResourceTaskData<T>, ResourceLoadError>>;
+pub type ManagerLoadTask<T> = ManagerTask<ResourceTaskResult<T>>;
 pub type ManagerUpdateTask = ManagerTask<()>;
 
 pub struct ResourceTaskData<T: ?Sized + Send + Sync + 'static> {
     pub value: Box<T>,
     pub dependencies: DependencyGraphLayer,
 }
+pub type ResourceTaskResult<T> = Result<ResourceTaskData<T>, ResourceLoadError>;
 
-#[derive(Debug, Clone)]
-pub struct SourceMetadata {
-    pub hash: Option<String>,
-    pub source_idx: SourceIndex,
+#[async_trait]
+trait LoadFn<T>: Send + Sync + 'static {
+    async fn load(&self, ctx: ResourceLoadContext) -> T;
 }
 
-impl Default for SourceMetadata {
-    fn default() -> Self {
+struct LoadDefaultFn<L: ?Sized, F> {
+    id: ResourceId,
+    load_params: ResourceLoadParams<L>,
+    sources: Arc<Sources>,
+    load_default_fn: F,
+}
+
+impl<L: ?Sized, F> LoadDefaultFn<L, F> {
+    fn new(
+        id: ResourceId,
+        load_params: ResourceLoadParams<L>,
+        sources: Arc<Sources>,
+        load_default_fn: F,
+    ) -> Self {
         Self {
-            hash: None,
-            source_idx: SourceIndex::max(),
+            id,
+            load_params,
+            sources,
+            load_default_fn,
         }
     }
 }
 
-impl SourceMetadata {
-    #[inline]
-    pub fn valid_for_update(&self, new_hash: &str, new_source_idx: &SourceIndex) -> bool {
-        if let Some(hash) = &self.hash && hash == new_hash {
-            return false
+#[async_trait]
+impl<L, F> LoadFn<ResourceTaskResult<L::Output>> for LoadDefaultFn<L, F>
+where
+    L: ?Sized + ResourceLoader,
+    for<'any> F: (Fn(&'any ResourceLoadContext)
+        -> BoxFuture<'any, Result<Box<L::Output>, ResourceLoadError>>) + Send + Sync + 'static,
+{
+    async fn load(&self, ctx: ResourceLoadContext) -> ResourceTaskResult<L::Output> {
+        if self.load_params.operation == ResourceLoadOperation::Load {
+            // If this is the original load, we need to start watching for updates
+            self.sources.watch(self.id).await;
         }
-        new_source_idx <= &self.source_idx
+
+        match (self.load_default_fn)(&ctx).await {
+            Ok(value) => {
+                let dependencies = ctx.dependencies.into_inner();
+                Ok(ResourceTaskData {
+                    value,
+                    dependencies,
+                })
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+enum ResourceLoadCachedData<L: ?Sized + ResourceLoader> {
+    Loaded(ResourceTaskData<L::Output>),
+    Cached,
+}
+
+#[async_trait]
+trait FindAndLoadFnCacheType<L: ?Sized + ResourceLoader>: Send + Sync + 'static {
+    type Output;
+
+    async fn check_cache_output(&self, metadata: &ResourceMetadata) -> Option<Self::Output>;
+
+    fn wrap_output(&self, value: Box<L::Output>, dependencies: DependencyGraphLayer) -> Self::Output;
+}
+
+#[derive(Educe)]
+#[educe(Default)]
+struct NoCache<L: ?Sized>(PhantomData<L>);
+
+#[async_trait]
+impl<L: ?Sized + ResourceLoader> FindAndLoadFnCacheType<L> for NoCache<L> {
+    type Output = ResourceTaskData<L::Output>;
+
+    async fn check_cache_output(&self, _metadata: &ResourceMetadata) -> Option<Self::Output> {
+        None
+    }
+
+    fn wrap_output(&self, value: Box<L::Output>, dependencies: DependencyGraphLayer) -> Self::Output {
+        ResourceTaskData {
+            value,
+            dependencies,
+        }
+    }
+}
+
+struct CheckCache<L: ?Sized> {
+    first_hash: Option<String>,
+    dep_check: Mutex<Option<DependencyCheckReceiver>>,
+    _phantom: PhantomData<L>,
+}
+
+#[async_trait]
+impl<L: ?Sized + ResourceLoader> FindAndLoadFnCacheType<L> for CheckCache<L> {
+    type Output = ResourceLoadCachedData<L>;
+
+    async fn check_cache_output(&self, metadata: &ResourceMetadata) -> Option<Self::Output> {
+        if self.first_hash.as_ref() == Some(&metadata.hash) {
+            let dep_check = self.dep_check.lock().take()
+                .expect("FindAndLoadFn<L, CheckCache> can only be used once");
+            let dep_triggered = dep_check.check().await;
+            if !dep_triggered {
+                trace!(%dep_triggered, "Yielding cached resource");
+                Some(ResourceLoadCachedData::Cached)
+            } else {
+                trace!(%dep_triggered, "Dependency triggered new resource load");
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn wrap_output(&self, value: Box<L::Output>, dependencies: DependencyGraphLayer) -> Self::Output {
+        ResourceLoadCachedData::Loaded(ResourceTaskData {
+            value,
+            dependencies,
+        })
+    }
+}
+
+struct FindAndLoadFn<L: ?Sized, C> {
+    id: ResourceId,
+    load_params: ResourceLoadParams<L>,
+    sources: Arc<Sources>,
+    cache: Weak<Cache>,
+    cache_type: C,
+}
+
+impl<L: ?Sized> FindAndLoadFn<L, NoCache<L>> {
+    fn new(
+        id: ResourceId,
+        load_params: ResourceLoadParams<L>,
+        cache: &Arc<Cache>,
+    ) -> Self {
+        Self {
+            id,
+            load_params,
+            sources: cache.sources.clone(),
+            cache: Arc::downgrade(cache),
+            cache_type: NoCache::default(),
+        }
+    }
+}
+
+impl<L: ?Sized> FindAndLoadFn<L, CheckCache<L>> {
+    fn new_cached(
+        id: ResourceId,
+        load_params: ResourceLoadParams<L>,
+        first_hash: Option<String>,
+        dep_check: DependencyCheckReceiver,
+        cache: &Arc<Cache>,
+    ) -> Self {
+        Self {
+            id,
+            load_params,
+            sources: cache.sources.clone(),
+            cache: Arc::downgrade(cache),
+            cache_type: CheckCache {
+                first_hash,
+                dep_check: Mutex::new(Some(dep_check)),
+                _phantom: PhantomData,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl<L, C> LoadFn<Result<C::Output, ResourceLoadError>> for FindAndLoadFn<L, C>
+where
+    L: ?Sized + ResourceLoader,
+    C: FindAndLoadFnCacheType<L>,
+{
+    async fn load(&self, ctx: ResourceLoadContext) -> Result<C::Output, ResourceLoadError> {
+        let source_type = self.load_params.loader.source_type();
+        let data = match source_type {
+            ResourceLoaderSourceType::FirstFound | ResourceLoaderSourceType::All => {
+                let metadata = self.sources.find_data(
+                    self.id,
+                    source_type,
+                    self.load_params.config.selection.clone(),
+                ).await?;
+                trace!(?metadata, "Found source data");
+
+                let first_metadata = metadata.first()
+                    .ok_or("missing first metadata")?;
+
+                if source_type == ResourceLoaderSourceType::FirstFound {
+                    if let Some(cached) = self.cache_type.check_cache_output(first_metadata).await {
+                        return Ok(cached)
+                    }
+                }
+
+                if let Some(cache) = self.cache.upgrade() {
+                    let entries = cache.entries_with_group(self.id).await;
+                    let group_lock = entries.group(self.id).unwrap();
+                    let mut group = group_lock.upgradable_read();
+                    if group.first_hash.as_ref() != Some(&first_metadata.hash) {
+                        group.with_upgraded(|group| {
+                            group.first_hash = Some(first_metadata.hash.clone());
+                        });
+                    }
+                }
+
+                if self.load_params.operation == ResourceLoadOperation::Load {
+                    // If this is the original load, we need to start watching for updates
+                    self.sources.watch(self.id).await;
+                }
+
+                ResourceLoadDataSet::from_iter(metadata)
+            },
+            ResourceLoaderSourceType::Virtual => {
+                ResourceLoadDataSet::default()
+            },
+        };
+
+        match self.load_params.loader.load(data, &ctx).await {
+            Ok(value) => {
+                let dependencies = ctx.dependencies.into_inner();
+                Ok(self.cache_type.wrap_output(
+                    value,
+                    dependencies,
+                ))
+            },
+            Err(e) => Err(e),
+        }
     }
 }
 
 struct UpdateWork<L: ?Sized + ResourceLoader> {
     id: ResourceId,
-    source_idx: SourceIndex,
-    loader: Arc<L>,
     load_params: ResourceLoadParams<L>,
-    load_fn: Arc<dyn (Fn(
-        ResourceLoadContext,
-    ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + Send + Sync + 'static>,
+    first_hash: Option<String>,
     cache: Weak<Cache>,
     wakers: Arc<MultiWaker>,
+    dep_check: DependencyCheck,
     update_lock: Arc<UpdateLock>,
 }
 
 impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
     fn new(
         id: ResourceId,
-        source_idx: SourceIndex,
         loader: Arc<L>,
+        load_config: LoadConfig,
+        first_hash: Option<String>,
         cache: &Arc<Cache>,
         wakers: Arc<MultiWaker>,
+        dep_check: DependencyCheck,
         update_lock: Arc<UpdateLock>,
     ) -> Self {
         let load_params = ResourceLoadParams {
             loader: loader.clone(),
-            priority: TaskPriority::Update,
+            config: load_config,
             parents: HashSet::default(),
             resource_cache: Arc::new(RwLock::new(HashMap::default())),
             operation: ResourceLoadOperation::Update,
         };
-        let load_fn = Arc::new(cache.find_and_load_fn::<L>(id, &load_params));
 
         Self {
             id,
-            source_idx,
-            loader,
             load_params,
-            load_fn,
+            first_hash,
             cache: Arc::downgrade(cache),
             wakers,
+            dep_check,
             update_lock,
         }
     }
 
     fn check_output_requested(
+        cache: &Arc<Cache>,
         group: &mut CacheGroup,
         id: ResourceId,
         loader: &Arc<L>,
+        load_config: LoadConfig,
         task_data: ResourceTaskData<L::Output>,
         wakers: &Arc<MultiWaker>,
     ) {
@@ -353,10 +634,12 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
             let resource = Arc::new(Resource::new(
                 (id, &**loader),
                 task_data.value,
+                CacheResourceDropHandler::from(cache),
             ));
             let entry = CacheEntryTyped::from_parts(
                 id,
                 loader.clone(),
+                load_config,
                 CacheEntryTypedInner::Loaded {
                     strong: resource,
                 },
@@ -368,14 +651,42 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
     }
 
     fn handle_expired(
+        cache: &Arc<Cache>,
         group: &mut CacheGroup,
         id: ResourceId,
         loader: &Arc<L>,
+        load_config: LoadConfig,
         task_data: ResourceTaskData<L::Output>,
         wakers: &Arc<MultiWaker>,
     ) {
         debug!(%id, "Cache entry expired before resource finished updating");
-        Self::check_output_requested(group, id, loader, task_data, wakers);
+        Self::check_output_requested(
+            cache,
+            group,
+            id,
+            loader,
+            load_config,
+            task_data,
+            wakers,
+        );
+    }
+
+    async fn reset_inner_state(
+        cache: &Arc<Cache>,
+        id: ResourceId,
+        loader: &Arc<L>,
+    ) {
+        let entries = cache.entries.read().await;
+        if let Some(group) = entries.group(id) {
+            // check for cancellation before making a mutating change
+            future::yield_now().await;
+            let mut group = group.write();
+            if let Some(entry) = group.get_mut(loader) {
+                if let CacheEntryTypedInner::Updating { weak, .. } = &entry.inner {
+                    entry.inner = CacheEntryTypedInner::Value { weak: weak.clone() };
+                }
+            }
+        }
     }
 
     async fn execute(self) {
@@ -387,61 +698,74 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
             },
         };
 
-        let key = res_key(self.id, &*self.loader);
+        let key = res_key(self.id, &*self.load_params.loader);
 
         let _start_load_lock = self.update_lock.start_load().await;
+        let (dep_trigger, dep_check) = self.dep_check.resolve().await;
+
         let result = {
+            let load_fn = FindAndLoadFn::new_cached(
+                self.id,
+                self.load_params.clone(),
+                self.first_hash,
+                dep_check,
+                &cache,
+            );
+
             #[cfg(test)]
             let _load_lock = self.update_lock.sync.load.run(key.clone()).await;
             let ctx = ResourceLoadContext::new(
                 cache.clone(),
                 key.clone(),
-                self.load_params.priority,
+                self.load_params.config.clone(),
+                self.load_params.operation,
                 self.load_params.parents,
                 self.load_params.resource_cache,
             );
-            (self.load_fn)(ctx).await
+            load_fn.load(ctx).await
         };
 
         #[cfg(test)]
         let _update_lock = self.update_lock.sync.update.run(key).await;
 
         let task_data = match result {
-            Ok(task_data) => task_data,
+            Ok(ResourceLoadCachedData::Loaded(task_data)) => task_data,
+            Ok(ResourceLoadCachedData::Cached) => {
+                trace!(id = %self.id, "Skipping update for cached data");
+                // the found data matches what is cached, so no need to continue with the update
+                Self::reset_inner_state(&cache, self.id, &self.load_params.loader).await;
+                return
+            },
             Err(error) => {
                 warn!(
                     id = %self.id,
                     ?error,
                     "Resource failed to load while updating; will be left unchanged",
                 );
-                let entries = cache.entries.read().await;
-                if let Some(group) = entries.group(self.id) {
-                    let mut group = group.write().await;
-                    // check for cancellation before making a mutating change
-                    smol::future::yield_now().await;
-                    if let Some(entry) = group.get_mut(&self.loader) {
-                        if let CacheEntryTypedInner::Updating { weak, .. } = &entry.inner {
-                            entry.inner = CacheEntryTypedInner::Value { weak: weak.clone() };
-                        }
-                    }
-                }
+                Self::reset_inner_state(&cache, self.id, &self.load_params.loader).await;
                 return
             }
         };
 
+        // At this point, we know the source data has changed, so regardless of what else happens,
+        // notify dependencies
+        dep_trigger.trigger();
+
         let resource = {
             let entries = cache.entries_with_group(self.id).await;
             let group_lock = entries.group(self.id).unwrap();
-            let mut group = group_lock.write().await;
             // check for cancellation before making any mutating changes
-            smol::future::yield_now().await;
-            let entry = match group.get_mut(&self.loader) {
+            future::yield_now().await;
+            let mut group = group_lock.write();
+            let entry = match group.get_mut(&self.load_params.loader) {
                 Some(entry) => entry,
                 None => {
                     Self::handle_expired(
+                        &cache,
                         &mut group,
                         self.id,
-                        &self.loader,
+                        &self.load_params.loader,
+                        self.load_params.config,
                         task_data,
                         &self.wakers,
                     );
@@ -453,15 +777,16 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
                 CacheEntryTypedInner::Loading { wakers, .. } => {
                     self.wakers.extend(wakers);
                     let resource = Arc::new(Resource::new(
-                        (self.id, &*self.loader),
+                        (self.id, &*self.load_params.loader),
                         task_data.value,
+                        CacheResourceDropHandler::from(&cache),
                     ));
                     entry.inner = CacheEntryTypedInner::Loaded {
                         strong: resource.clone(),
                     };
                     task_data.dependencies.apply(&mut cache.dependencies.write());
-                    cache.sources.watch_n(&self.id, &self.source_idx);
 
+                    trace!(id = %self.id, "Replacing loading resource with loaded update");
                     entry.inner = if !self.wakers.is_empty() {
                         // at least one future is waiting on this, so we can set a strong reference
                         CacheEntryTypedInner::Loaded {
@@ -484,9 +809,11 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
                         strong
                     } else {
                         Self::handle_expired(
+                            &cache,
                             &mut group,
                             self.id,
-                            &self.loader,
+                            &self.load_params.loader,
+                            self.load_params.config,
                             task_data,
                             &self.wakers,
                         );
@@ -499,9 +826,11 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
                         "Tried to update errored Resource, ignoring",
                     );
                     Self::check_output_requested(
+                        &cache,
                         &mut group,
                         self.id,
-                        &self.loader,
+                        &self.load_params.loader,
+                        self.load_params.config,
                         task_data,
                         &self.wakers,
                     );
@@ -511,10 +840,11 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
         };
 
         task_data.dependencies.apply(&mut cache.dependencies.write());
-        cache.sources.watch_n(&self.id, &self.source_idx);
 
+        // TODO: technically, multiple updates could attempt to mutate the resource at the same time;
+        //  need better locking here
         let (resource_mut, drop_checker) = ResourceMut::from_resource(resource.clone());
-        self.loader.update(resource_mut, task_data.value).await;
+        self.load_params.loader.update(resource_mut, task_data.value).await;
 
         // Drop checker is used to wait until ResourceMut is no longer used, in case the update
         // needed to be delayed beyond the resolution of loader.update()
@@ -523,13 +853,13 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
             Err(_) => { /* sender was dropped, this is expected */ },
         }
 
-        resource.update_sub_resources().await;
+        resource.execute_update_callbacks().await;
 
         let entries = cache.entries_with_group(self.id).await;
         let group_lock = entries.group(self.id).unwrap();
-        let mut group = group_lock.write().await;
         // check for cancellation before making a mutating change
-        smol::future::yield_now().await;
+        future::yield_now().await;
+        let mut group = group_lock.write();
 
         let mut entry_inner = if !self.wakers.is_empty() {
             // at least one future is waiting on this, so we can insert a strong reference
@@ -541,7 +871,7 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
                 weak: Arc::downgrade(&resource),
             }
         };
-        if let Some(entry) = group.get_mut(&self.loader) {
+        if let Some(entry) = group.get_mut(&self.load_params.loader) {
             std::mem::swap(&mut entry.inner, &mut entry_inner);
             if let CacheEntryTypedInner::Updating { task, .. } = entry_inner {
                 // Let this task cleanly complete without being canceled.
@@ -550,7 +880,8 @@ impl<L: ?Sized + ResourceLoader> UpdateWork<L> {
         } else {
             group.insert(CacheEntryTyped::from_parts(
                 self.id,
-                self.loader,
+                self.load_params.loader,
+                self.load_params.config,
                 entry_inner,
             ));
         }
@@ -591,27 +922,11 @@ impl<T: ?Sized + Send + Sync + 'static> From<ResourceLoadResult<T>> for EntryGet
     }
 }
 
-/*#[derive(Debug, Clone)]
-struct SourceMetadata {
-    hash: String,
-    source_idx: SourceIndex,
+pub enum UpdateResult<T> {
+    Started(T),
+    Skipped,
+    Cleanup,
 }
-
-#[derive(Debug, Clone)]
-enum CacheEntrySourceMetadata {
-    NoSource,
-    SingleSource(SourceMetadata),
-}
-
-impl CacheEntrySourceMetadata {
-    fn valid_for_update(&self, new_hash: &str, new_source_idx: &SourceIndex) -> bool {
-        match self {
-            Self::NoSource => true,
-            Self::SingleSource(metadata) =>
-                &metadata.hash != new_hash && new_source_idx <= &metadata.source_idx,
-        }
-    }
-}*/
 
 enum CacheEntryTypedInner<L: ?Sized + ResourceLoader> {
     Loading {
@@ -632,6 +947,7 @@ enum CacheEntryTypedInner<L: ?Sized + ResourceLoader> {
     Updating {
         weak: Weak<Resource<L::Output>>,
         task: ManagerUpdateTask,
+        dep_type: Option<DependencyType>,
         wakers: Arc<MultiWaker>,
     }
 }
@@ -639,6 +955,7 @@ enum CacheEntryTypedInner<L: ?Sized + ResourceLoader> {
 pub struct CacheEntryTyped<L: ?Sized + ResourceLoader> {
     id: ResourceId,
     loader: Arc<L>,
+    load_config: LoadConfig,
     inner: CacheEntryTypedInner<L>,
 }
 
@@ -647,11 +964,13 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
         task: ManagerLoadTask<L::Output>,
         id: ResourceId,
         loader: Arc<L>,
+        load_config: LoadConfig,
         dependencies: Arc<RwLock<DependencyGraph>>,
     ) -> Self {
         Self {
             id,
             loader,
+            load_config,
             inner: CacheEntryTypedInner::Loading {
                 task,
                 wakers: Arc::new(MultiWaker::default()),
@@ -663,11 +982,13 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
     fn from_parts(
         id: ResourceId,
         loader: Arc<L>,
+        load_config: LoadConfig,
         inner: CacheEntryTypedInner<L>,
     ) -> Self {
         Self {
             id,
             loader,
+            load_config,
             inner,
         }
     }
@@ -684,7 +1005,11 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
         }
     }
 
-    fn poll(&mut self, new_waker: Option<&Arc<AtomicWaker>>) -> Poll<EntryGetResult<L::Output>> {
+    fn poll(
+        &mut self,
+        cache: &Arc<Cache>,
+        new_waker: Option<&Arc<AtomicWaker>>,
+    ) -> Poll<EntryGetResult<L::Output>> {
         match &mut self.inner {
             CacheEntryTypedInner::Loading {
                 task,
@@ -704,6 +1029,7 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
                                 let resource = Arc::new(Resource::new(
                                     (self.id, &*self.loader),
                                     data.value,
+                                    CacheResourceDropHandler::from(cache),
                                 ));
                                 data.dependencies.apply(&mut dependencies.write());
                                 self.inner = CacheEntryTypedInner::Value {
@@ -736,6 +1062,7 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
             CacheEntryTypedInner::Updating {
                 weak,
                 task,
+                dep_type,
                 wakers,
             } => {
                 if let Some(new_waker) = new_waker {
@@ -750,14 +1077,34 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
                         unreachable!("update task should be replaced before completing")
                     },
                     Poll::Pending => {
-                        match weak.upgrade() {
-                            Some(resource)
-                                => Poll::Ready(EntryGetResult::Ok(resource)),
-                            None => Poll::Pending,
+                        match dep_type {
+                            None | Some(DependencyType::Strict) => Poll::Pending,
+                            Some(DependencyType::Relaxed | DependencyType::RelaxedTrigger) => {
+                                match weak.upgrade() {
+                                    Some(resource)
+                                        => Poll::Ready(EntryGetResult::Ok(resource)),
+                                    None => Poll::Pending,
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn should_drop(&self) -> bool {
+        match &self.inner {
+            CacheEntryTypedInner::Loading { .. } |
+            CacheEntryTypedInner::Loaded { .. } => false,
+            CacheEntryTypedInner::Value { weak } |
+            CacheEntryTypedInner::Updating { weak, .. }=> {
+                match weak.upgrade() {
+                    Some(_) => false,
+                    None => true,
+                }
+            },
+            CacheEntryTypedInner::Error(_) => true,
         }
     }
 }
@@ -765,19 +1112,23 @@ impl<L: ?Sized + ResourceLoader> CacheEntryTyped<L> {
 pub trait CacheEntry: Send + Sync + 'static {
     fn start_update(
         &mut self,
+        first_hash: Option<String>,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: Arc<UpdateLock>,
-    ) -> bool;
+        dep_check: DependencyCheck,
+        dep_type: Option<DependencyType>,
+    ) -> UpdateResult<()>;
 }
 
 impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
     fn start_update(
         &mut self,
+        first_hash: Option<String>,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: Arc<UpdateLock>,
-    ) -> bool {
+        dep_check: DependencyCheck,
+        dep_type: Option<DependencyType>,
+    ) -> UpdateResult<()> {
         // Use an empty "Value" as a placeholder
         let mut inner = CacheEntryTypedInner::Value { weak: Weak::default() };
         std::mem::swap(&mut inner, &mut self.inner);
@@ -791,21 +1142,21 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
                 if let Some(_) = weak.upgrade() {
                     (weak, None, Arc::new(MultiWaker::default()))
                 } else {
-                    // Nothing to update
+                    // Nothing to update, but entry will be cleared
                     self.inner = CacheEntryTypedInner::Value { weak };
                     #[cfg(test)]
                     update_lock.sync.update.mark_attempt(res_key(self.id, &*self.loader));
-                    return false
+                    return UpdateResult::Cleanup
                 }
             },
             CacheEntryTypedInner::Error(error) => {
-                // Nothing to update
+                // Nothing to update, but entry will be cleared
                 self.inner = CacheEntryTypedInner::Error(error);
                 #[cfg(test)]
                 update_lock.sync.update.mark_attempt(res_key(self.id, &*self.loader));
-                return false
+                return UpdateResult::Cleanup
             },
-            CacheEntryTypedInner::Updating { weak, task, wakers }
+            CacheEntryTypedInner::Updating { weak, task, wakers, .. }
                 => (weak, Some(task), wakers),
         };
 
@@ -825,10 +1176,12 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
 
         let work = UpdateWork::new(
             self.id,
-            src_idx.clone(),
             self.loader.clone(),
+            self.load_config.clone(),
+            first_hash,
             cache,
             wakers.clone(),
+            dep_check,
             update_lock,
         );
 
@@ -845,10 +1198,11 @@ impl<L: ?Sized + ResourceLoader> CacheEntry for CacheEntryTyped<L> {
         self.inner = CacheEntryTypedInner::Updating {
             weak,
             task,
+            dep_type,
             wakers
         };
 
-        true
+        UpdateResult::Started(())
     }
 }
 
@@ -887,56 +1241,173 @@ impl<L: ?Sized + ResourceLoader> CacheSubGroupTyped<L> {
 pub trait CacheSubGroup: Any + Send + Sync + 'static {
     fn start_update(
         &mut self,
+        first_hash: Option<&String>,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: &Arc<UpdateLock>,
-        dependent: bool,
-    ) -> HashSet<BoxedResKey>;
+        update_type: CacheGroupUpdateType,
+        dep_map: &mut HashMap<BoxedResKey, DependencyCheckBuilder>,
+        stale_keys: &mut HashSet<BoxedResKey>,
+    ) -> UpdateResult<NonZeroUsize>;
+
+    fn start_dependent_update(
+        &mut self,
+        key: &dyn ResKey,
+        cache: &Arc<Cache>,
+        update_lock: &Arc<UpdateLock>,
+        dep_type: DependencyType,
+    ) -> UpdateResult<DependencyCheckBuilder>;
+
+    fn try_drop_entry(
+        &mut self,
+        key: BoxedResKey,
+    ) -> bool;
+
+    fn contains(
+        &self,
+        key: &dyn ResKey,
+    ) -> bool;
 }
 
 impl<L: ?Sized + ResourceLoader> CacheSubGroup for CacheSubGroupTyped<L> {
     fn start_update(
         &mut self,
+        first_hash: Option<&String>,
         cache: &Arc<Cache>,
-        src_idx: &SourceIndex,
         update_lock: &Arc<UpdateLock>,
-        dependent: bool,
-    ) -> HashSet<BoxedResKey> {
-        let mut keys = HashSet::default();
+        update_type: CacheGroupUpdateType,
+        dep_map: &mut HashMap<BoxedResKey, DependencyCheckBuilder>,
+        stale_keys: &mut HashSet<BoxedResKey>,
+    ) -> UpdateResult<NonZeroUsize> {
+        let mut count = 0;
         let mut remove = HashSet::default();
         for (k, entry) in self.entries.iter_mut() {
-            if entry.loader.source_type() == ResourceLoaderSourceType::Virtual && !dependent {
-                #[cfg(test)]
-                update_lock.sync.update.mark_attempt(res_key(entry.id, &*entry.loader));
-                continue
-            }
-            if entry.start_update(cache, src_idx, update_lock.clone()) {
-                keys.insert(res_key(entry.id, &*entry.loader));
-            } else {
-                remove.insert(k.clone());
+            match (update_type, entry.loader.source_type()) {
+                (CacheGroupUpdateType::SkipFirstFound, ResourceLoaderSourceType::FirstFound) |
+                (_, ResourceLoaderSourceType::Virtual) => {
+                    #[cfg(test)]
+                    update_lock.sync.update.mark_attempt(res_key(entry.id, &*entry.loader));
+                    continue
+                },
+                (CacheGroupUpdateType::All, ResourceLoaderSourceType::FirstFound) |
+                (_, ResourceLoaderSourceType::All) => {
+                    let (dep_check_builder, dep_check) = DependencyCheck::new();
+                    let result = entry.start_update(
+                        first_hash.cloned(),
+                        cache,
+                        update_lock.clone(),
+                        dep_check,
+                        None,
+                    );
+                    match result {
+                        UpdateResult::Started(()) => {
+                            let key = res_key(entry.id, &*entry.loader);
+                            trace!(?key, "Starting resource update");
+                            count += 1;
+                            dep_map.insert(key, dep_check_builder);
+                        },
+                        UpdateResult::Skipped => {},
+                        UpdateResult::Cleanup => {
+                            stale_keys.insert(res_key(entry.id, &*entry.loader));
+                            remove.insert(k.clone());
+                        },
+                    }
+                }
             }
         }
+
         for k in remove {
             self.entries.remove(&k);
         }
-        keys
+
+        if self.entries.is_empty() {
+            // This sub-group now needs to be cleaned up
+            UpdateResult::Cleanup
+        } else if count == 0 {
+            UpdateResult::Skipped
+        } else {
+            // SAFETY: we just checked for '0' in the other branch
+            UpdateResult::Started(unsafe { NonZeroUsize::new_unchecked(count) })
+        }
+    }
+
+    fn start_dependent_update(
+        &mut self,
+        key: &dyn ResKey,
+        cache: &Arc<Cache>,
+        update_lock: &Arc<UpdateLock>,
+        dep_type: DependencyType,
+    ) -> UpdateResult<DependencyCheckBuilder> {
+        let t_key = match key.try_key::<L>() {
+            Some(k) => k,
+            None => return UpdateResult::Skipped,
+        };
+        let entry = match self.entries.get_mut(t_key) {
+            Some(e) => e,
+            None => return UpdateResult::Skipped,
+        };
+
+        let (dep_check_builder, dep_check) = DependencyCheck::new();
+        let result = entry.start_update(
+            None,
+            cache,
+            update_lock.clone(),
+            dep_check,
+            Some(dep_type),
+        );
+        match result {
+            UpdateResult::Started(()) => {
+                trace!(?key, "Starting dependent resource update");
+                UpdateResult::Started(dep_check_builder)
+            },
+            UpdateResult::Cleanup => {
+                self.entries.remove(t_key);
+                if self.entries.is_empty() {
+                    UpdateResult::Cleanup
+                } else {
+                    UpdateResult::Skipped
+                }
+            },
+            UpdateResult::Skipped => UpdateResult::Skipped,
+        }
+    }
+
+    fn try_drop_entry(&mut self, key: BoxedResKey) -> bool {
+        if let Some(key) = key.try_key::<L>() {
+            if let Some(entry) = self.entries.get(key) && entry.should_drop() {
+                self.entries.remove(key);
+            }
+        }
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn contains(&self, key: &dyn ResKey) -> bool {
+        if let Some(key) = key.try_key::<L>() {
+            self.entries.contains_key(key)
+        } else {
+            false
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CacheGroupUpdateResult {
-    Skipped,
-    Moved,
-    Updated(HashSet<BoxedResKey>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheGroupUpdateType {
+    SkipFirstFound,
+    All,
 }
 
 #[derive(Default)]
 pub struct CacheGroup {
-    metadata: SourceMetadata,
+    first_hash: Option<String>,
     sub_groups: HashMap<TypeId, Box<dyn CacheSubGroup>>,
 }
 
 impl CacheGroup {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sub_groups.is_empty()
+    }
+
     pub fn sub_group<L>(&self) -> Option<&CacheSubGroupTyped<L>>
     where
         L: ?Sized + ResourceLoader,
@@ -1006,88 +1477,112 @@ impl CacheGroup {
         }
     }
 
+    #[inline]
+    fn contains(&self, key: &dyn ResKey) -> bool {
+        if let Some(sub_group) = self.sub_groups.get(&key.loader_type()) {
+            sub_group.contains(key)
+        } else {
+            false
+        }
+    }
+
     pub fn start_update(
         &mut self,
-        id: ResourceId,
         update: ResourceUpdate,
-        source_idx: &SourceIndex,
-        sources: &Sources,
         update_lock: &Arc<UpdateLock>,
+        dep_map: &mut HashMap<BoxedResKey, DependencyCheckBuilder>,
+        stale_keys: &mut HashSet<BoxedResKey>,
         cache: &Arc<Cache>,
-    ) -> CacheGroupUpdateResult {
-        let (hash, source_idx) = match update {
-            ResourceUpdate::Added(hash) | ResourceUpdate::Modified(hash) => {
-                if !self.metadata.valid_for_update(&hash, source_idx) {
-                    return CacheGroupUpdateResult::Skipped
-                }
-
-                (hash, source_idx.clone())
-            },
-            ResourceUpdate::Removed => {
-                let new_source = match sources.find_hash(&id) {
-                    Some(new_source) => new_source,
-                    // Data was removed, but there isn't a backup. Leave existing
-                    // entry alone for now
-                    None => {
-                        warn!(%id, "All valid data sources have been removed for active resource");
-                        return CacheGroupUpdateResult::Skipped
-                    },
-                };
-
-                (new_source.hash, new_source.idx)
-            },
-            ResourceUpdate::MovedSourceIndex(old_source_idx) => {
-                let result = if self.metadata.source_idx == old_source_idx {
-                    self.metadata.source_idx = source_idx.clone();
-                    CacheGroupUpdateResult::Moved
+    ) -> UpdateResult<NonZeroUsize> {
+        let update_type = match update {
+            ResourceUpdate::Removed(hash) => {
+                if let Some(first_hash) = &self.first_hash && first_hash != &hash {
+                    CacheGroupUpdateType::SkipFirstFound
                 } else {
-                    CacheGroupUpdateResult::Skipped
-                };
-                return result
+                    CacheGroupUpdateType::All
+                }
             },
+            ResourceUpdate::MultiRemoved => CacheGroupUpdateType::All,
+            ResourceUpdate::Added(hash) => {
+                if let Some(first_hash) = &self.first_hash && first_hash == &hash {
+                    CacheGroupUpdateType::SkipFirstFound
+                } else {
+                    CacheGroupUpdateType::All
+                }
+            },
+            ResourceUpdate::MultiAdded => CacheGroupUpdateType::All,
         };
 
-        self.metadata.hash = Some(hash);
-        self.metadata.source_idx = source_idx;
-
-        let mut keys = HashSet::default();
-        for sub_group in self.sub_groups.values_mut() {
-            keys.extend(sub_group.start_update(
+        let mut count = 0;
+        let mut remove = HashSet::default();
+        for (k, sub_group) in self.sub_groups.iter_mut() {
+            let result = sub_group.start_update(
+                self.first_hash.as_ref(),
                 cache,
-                &self.metadata.source_idx,
                 update_lock,
-                false,
-            ));
+                update_type,
+                dep_map,
+                stale_keys,
+            );
+            match result {
+                UpdateResult::Started(c) => {
+                    count += c.get()
+                },
+                UpdateResult::Skipped => {},
+                UpdateResult::Cleanup => {
+                    remove.insert(*k);
+                }
+            }
         }
-        CacheGroupUpdateResult::Updated(keys)
+
+        for k in remove {
+            self.sub_groups.remove(&k);
+        }
+
+        if self.sub_groups.is_empty() {
+            self.first_hash = None;
+            UpdateResult::Cleanup
+        } else if count == 0 {
+            UpdateResult::Skipped
+        } else {
+            // SAFETY: we just checked for '0' in the other branch
+            UpdateResult::Started(unsafe { NonZeroUsize::new_unchecked(count) })
+        }
     }
 
     pub fn start_dependent_update(
         &mut self,
-        key: &BoxedResKey,
+        key: &dyn ResKey,
         update_lock: &Arc<UpdateLock>,
+        dep_type: DependencyType,
         cache: &Arc<Cache>,
-    ) -> CacheGroupUpdateResult {
-        if let Some(sub_group) = self.sub_groups.get_mut(&key.loader_type()) {
-            let keys = sub_group.start_update(
-                cache,
-                &self.metadata.source_idx,
-                update_lock,
-                true,
-            );
-            CacheGroupUpdateResult::Updated(keys)
+    ) -> UpdateResult<DependencyCheckBuilder> {
+        let loader_type = key.loader_type();
+        if let Some(sub_group) = self.sub_groups.get_mut(&loader_type) {
+            match sub_group.start_dependent_update(key, cache, update_lock, dep_type) {
+                UpdateResult::Cleanup => {
+                    self.sub_groups.remove(&loader_type);
+                    if self.sub_groups.is_empty() {
+                        self.first_hash = None;
+                        UpdateResult::Cleanup
+                    } else {
+                        UpdateResult::Skipped
+                    }
+                },
+                result => result,
+            }
         } else {
-            CacheGroupUpdateResult::Skipped
+            UpdateResult::Skipped
         }
     }
 }
 
 #[derive(Default)]
-pub struct CacheEntries(HashMap<ResourceId, smol::lock::RwLock<CacheGroup>>);
+pub struct CacheEntries(HashMap<ResourceId, RwLock<CacheGroup>>);
 
 impl CacheEntries {
     #[inline]
-    pub fn group(&self, id: ResourceId) -> Option<&smol::lock::RwLock<CacheGroup>> {
+    pub fn group(&self, id: ResourceId) -> Option<&RwLock<CacheGroup>> {
         self.0.get(&id)
     }
 
@@ -1100,6 +1595,20 @@ impl CacheEntries {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+
+    pub fn contains(&self, key: impl AsRef<dyn ResKey>) -> bool {
+        let key = key.as_ref();
+        if let Some(group) = self.0.get(&key.id()) {
+            group.read().contains(key)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn remove_group(&mut self, id: ResourceId) -> bool {
+        self.0.remove(&id).is_some()
+    }
 }
 
 pub(in crate::resource) struct Cache {
@@ -1109,6 +1618,8 @@ pub(in crate::resource) struct Cache {
     dependencies: Arc<RwLock<DependencyGraph>>,
     #[cfg(test)]
     sync_load: Arc<super::tests::SyncContext<BoxedResKey>>,
+    #[cfg(test)]
+    sync_drop: Arc<super::tests::SyncContext<BoxedResKey>>,
 }
 
 impl Cache {
@@ -1119,6 +1630,8 @@ impl Cache {
         dependencies: Arc<RwLock<DependencyGraph>>,
         #[cfg(test)]
         sync_load: Arc<super::tests::SyncContext<BoxedResKey>>,
+        #[cfg(test)]
+        sync_drop: Arc<super::tests::SyncContext<BoxedResKey>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             entries: smol::lock::RwLock::new(CacheEntries::default()),
@@ -1127,7 +1640,14 @@ impl Cache {
             dependencies,
             #[cfg(test)]
             sync_load,
+            #[cfg(test)]
+            sync_drop,
         })
+    }
+
+    #[inline(always)]
+    pub fn sources(&self) -> &Arc<Sources> {
+        &self.sources
     }
 
     #[inline]
@@ -1165,32 +1685,14 @@ impl Cache {
         }
     }
 
-    async fn update_metadata(
-        &self,
-        id: ResourceId,
-        hash: String,
-        source_idx: SourceIndex,
-    ) {
-        let entries = self.entries.read().await;
-        if let Some(group) = entries.group(id) {
-            let mut group = group.write().await;
-            if source_idx < group.metadata.source_idx {
-                group.metadata.source_idx = source_idx;
-                group.metadata.hash = Some(hash);
-            }
-        }
-    }
-
     fn get<'lock, L>(
         self: &Arc<Self>,
         id: ResourceId,
-        load_fn: &Arc<impl (Fn(
-            ResourceLoadContext,
-        ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + Send + Sync + 'static>,
+        load_fn: &Arc<impl LoadFn<ResourceTaskResult<L::Output>>>,
         load_params: &ResourceLoadParams<L>,
         force_retry: bool,
-        group: smol::lock::RwLockUpgradableReadGuard<'lock, CacheGroup>,
-    ) -> Result<GetOrLoad<L>, smol::lock::RwLockWriteGuard<'lock, CacheGroup>>
+        group: RwLockUpgradableReadGuard<'lock, CacheGroup>,
+    ) -> Result<GetOrLoad<L>, RwLockWriteGuard<'lock, CacheGroup>>
     where
         L: ?Sized + ResourceLoader,
     {
@@ -1202,9 +1704,9 @@ impl Cache {
             } else {
                 // Entry exists, but needs to be mutated or is still loading
                 let waker = Arc::new(AtomicWaker::new());
-                let mut group = smol::lock::RwLockUpgradableReadGuard::upgrade_blocking(group);
+                let mut group = RwLockUpgradableReadGuard::upgrade(group);
                 let entry = group.get_mut(&load_params.loader).unwrap();
-                match entry.poll(Some(&waker)) {
+                match entry.poll(self, Some(&waker)) {
                     Poll::Ready(get_result) => {
                         if let Some(result) = get_result.try_result(force_retry) {
                             return Ok(GetOrLoad::Cached(result))
@@ -1225,7 +1727,7 @@ impl Cache {
             }
         }
 
-        Err(smol::lock::RwLockUpgradableReadGuard::upgrade_blocking(group))
+        Err(RwLockUpgradableReadGuard::upgrade(group))
     }
 
     pub fn get_or_load<L>(
@@ -1236,7 +1738,11 @@ impl Cache {
     where
         L: ?Sized + ResourceLoader,
     {
-        let load_fn = self.find_and_load_fn(id, &load_params);
+        let load_fn = FindAndLoadFn::new(
+            id,
+            load_params.clone(),
+            self,
+        );
         self.get_or_load_impl(id, load_params, load_fn, false)
     }
 
@@ -1251,7 +1757,12 @@ impl Cache {
         for<'any> DefaultFn: (Fn(&'any ResourceLoadContext)
             -> BoxFuture<'any, Result<Box<L::Output>, ResourceLoadError>>) + Send + Sync + 'static,
     {
-        let load_fn = self.load_default_fn(id, &load_params, default_fn);
+        let load_fn = LoadDefaultFn::new(
+            id,
+            load_params.clone(),
+            self.sources.clone(),
+            default_fn,
+        );
         self.get_or_load_impl(id, load_params, load_fn, true)
     }
 
@@ -1259,9 +1770,7 @@ impl Cache {
         self: &Arc<Self>,
         id: ResourceId,
         load_params: ResourceLoadParams<L>,
-        load_fn: impl (Fn(
-            ResourceLoadContext,
-        ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + Send + Sync + 'static,
+        load_fn: impl LoadFn<ResourceTaskResult<L::Output>>,
         force_retry: bool,
     ) -> GetOrLoad<L>
     where
@@ -1277,7 +1786,7 @@ impl Cache {
             &load_fn,
             &load_params,
             force_retry,
-            group.upgradable_read_blocking(),
+            group.upgradable_read(),
         ) {
             Ok(future) => return future,
             Err(group) => group,
@@ -1305,120 +1814,11 @@ impl Cache {
         }
     }
 
-    fn load_default_fn<L, DefaultFn>(
-        self: &Arc<Self>,
-        id: ResourceId,
-        load_params: &ResourceLoadParams<L>,
-        load_default_fn: DefaultFn,
-    ) -> impl (Fn(
-        ResourceLoadContext,
-    ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + Send + Sync + 'static
-    where
-        L: ?Sized + ResourceLoader,
-        for<'any> DefaultFn: (Fn(&'any ResourceLoadContext)
-            -> BoxFuture<'any, Result<Box<L::Output>, ResourceLoadError>>) + Send + Sync + 'static,
-    {
-        let sources = self.sources.clone();
-        let operation = load_params.operation;
-        let load_default_fn = Arc::new(load_default_fn);
-
-        move |ctx| {
-            let sources = sources.clone();
-            let load_default_fn = load_default_fn.clone();
-            async move {
-                if operation == ResourceLoadOperation::Load {
-                    // If this is the original load, we need to start watching for updates
-                    sources.watch_n(&id, &SourceIndex::max());
-                }
-
-                match load_default_fn(&ctx).await {
-                    Ok(value) => {
-                        let dependencies = ctx.dependencies.into_inner();
-                        Ok(ResourceTaskData {
-                            value,
-                            dependencies,
-                        })
-                    },
-                    Err(e) => Err(e),
-                }
-            }.boxed()
-        }
-    }
-
-    fn find_and_load_fn<L>(
-        self: &Arc<Self>,
-        id: ResourceId,
-        load_params: &ResourceLoadParams<L>,
-    ) -> impl (Fn(
-        ResourceLoadContext,
-    ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + Send + Sync + 'static
-    where
-        L: ?Sized + ResourceLoader,
-    {
-        let cache = Arc::downgrade(self);
-        let sources = self.sources.clone();
-        let operation = load_params.operation;
-        let loader = load_params.loader.clone();
-
-        move |ctx| {
-            let cache = cache.clone();
-            let sources = sources.clone();
-            let loader = loader.clone();
-            async move {
-                let data = match loader.source_type() {
-                    ResourceLoaderSourceType::FirstFound => {
-                        match sources.find_data(&id).await {
-                            Some(Ok(data)) => {
-                                trace!(
-                                    source_idx = %data.source.idx,
-                                    hash = ?data.source.hash,
-                                    "Found source data"
-                                );
-                                if let Some(cache) = cache.upgrade() {
-                                    cache.update_metadata(
-                                        id,
-                                        data.source.hash,
-                                        data.source.idx.clone(),
-                                    ).await;
-                                }
-
-                                if operation == ResourceLoadOperation::Load {
-                                    // If this is the original load, we need to start watching for updates
-                                    sources.watch_n(&id, &data.source.idx)
-                                }
-
-                                data.data
-                            },
-                            Some(Err(e)) => return Err(e),
-                            None => return Err(ResourceLoadError::NotFound(id.clone())),
-                        }
-                    },
-                    ResourceLoaderSourceType::Virtual => {
-                        Box::pin(smol::io::empty())
-                    },
-                };
-
-                match loader.load(data, &ctx).await {
-                    Ok(value) => {
-                        let dependencies = ctx.dependencies.into_inner();
-                        Ok(ResourceTaskData {
-                            value,
-                            dependencies,
-                        })
-                    },
-                    Err(e) => Err(e),
-                }
-            }.boxed()
-        }
-    }
-
     fn create_load_task<L>(
         self: &Arc<Self>,
         id: ResourceId,
         load_params: ResourceLoadParams<L>,
-        load_fn: Arc<impl (Fn(
-            ResourceLoadContext,
-        ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + ?Sized + Send + Sync + 'static>,
+        load_fn: Arc<impl LoadFn<ResourceTaskResult<L::Output>> + ?Sized>,
     ) -> ManagerLoadTask<L::Output>
     where
         L: ?Sized + ResourceLoader,
@@ -1429,13 +1829,15 @@ impl Cache {
         #[cfg(test)]
         let sync_load = self.sync_load.clone();
 
+        let task_priority = TaskPriority::from((load_params.operation, load_params.config.priority));
+
         let span = if load_params.parents.is_empty() {
-            info_span!("resource_load", id = %id, priority = %load_params.priority)
+            info_span!("resource_load", id = %id, priority = %task_priority)
         } else {
             info_span!("sub_load", id = %id)
         };
 
-        self.executor.spawn(load_params.priority, async move {
+        self.executor.spawn(task_priority, async move {
             let key = res_key(id, &*load_params.loader);
             #[cfg(test)]
             let _test_ctx_lock = sync_load.run(key.clone()).await;
@@ -1443,22 +1845,21 @@ impl Cache {
             let ctx = ResourceLoadContext::new(
                 cache,
                 key,
-                load_params.priority,
+                load_params.config,
+                load_params.operation,
                 load_params.parents,
                 load_params.resource_cache,
             );
 
-            load_fn(ctx).await
+            load_fn.load(ctx).await
         }.instrument(span))
     }
 
     fn start_load_task<L>(
-        self: &Arc<Cache>,
+        self: &Arc<Self>,
         id: ResourceId,
         load_params: ResourceLoadParams<L>,
-        load_fn: Arc<impl (Fn(
-            ResourceLoadContext,
-        ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + ?Sized + Send + Sync + 'static>,
+        load_fn: Arc<impl LoadFn<ResourceTaskResult<L::Output>> + ?Sized>,
         waker: &Arc<AtomicWaker>,
         group: &mut CacheGroup,
     ) -> Poll<ResourceLoadResult<L::Output>>
@@ -1466,6 +1867,7 @@ impl Cache {
         L: ?Sized + ResourceLoader,
     {
         let loader = load_params.loader.clone();
+        let load_config = load_params.config.clone();
         let task = self.create_load_task(
             id,
             load_params,
@@ -1476,11 +1878,12 @@ impl Cache {
             task,
             id,
             loader,
+            load_config,
             self.dependencies.clone(),
         );
 
         // Poll immediately so that the waker can be properly installed in the LoadTask
-        let poll_result = entry.poll(Some(waker));
+        let poll_result = entry.poll(self, Some(waker));
         group.insert(entry);
 
         match poll_result {
@@ -1490,9 +1893,141 @@ impl Cache {
         }
     }
 
+    pub fn clear_unused_dependencies(
+        self: &Arc<Self>,
+        key: BoxedResKey,
+        entries: &CacheEntries,
+        dependencies: &mut DependencyGraph,
+    ) -> HashSet<ResourceId> {
+        let mut queue = HashSet::from_iter([key]);
+        let mut checked = HashSet::default();
+        let mut unwatches = HashSet::default();
+
+        while let Some(key) = queue.extract_if(|_| true).next() {
+            if entries.contains(&key) {
+                // still used
+                checked.insert(key);
+                continue
+            }
+
+            if let Some(dep_node) = dependencies.get(&key) {
+                if !dep_node.is_root() {
+                    // still used
+                    checked.insert(key);
+                    continue
+                }
+
+                for (dependency, _) in dep_node.dependencies() {
+                    let dep_key = dependency.key();
+                    if !checked.contains(dep_key) {
+                        queue.insert(dep_key.to_box());
+                    }
+                }
+
+                dependencies.clear_dependencies(&key);
+            }
+
+            unwatches.insert(key.id());
+            checked.insert(key.clone());
+        }
+
+        // only unwatch IDs that are actually unused
+        unwatches.retain(|id| {
+            if entries.group(*id).is_some() {
+                return false
+            }
+
+            for dep_node in dependencies.nodes_for_id(*id) {
+                if !dep_node.is_root() {
+                    return false
+                }
+            }
+
+            true
+        });
+
+        unwatches
+    }
+
+    fn start_drop_task(
+        self: &Arc<Self>,
+        key: BoxedResKey,
+    ) {
+        let task = {
+            let cache = Arc::downgrade(self);
+            let key = key.clone();
+            let id = key.id();
+            let loader_type = key.loader_type();
+
+            async move {
+                let cache = match cache.upgrade() {
+                    Some(cache) => cache,
+                    None => return,
+                };
+                #[cfg(test)]
+                let _drop_lock = cache.sync_drop.run(key.clone()).await;
+
+                let mut remove_group = false;
+                {
+                    let entries = cache.entries.read().await;
+                    if let Some(group) = entries.group(id) {
+                        let mut group = group.write();
+                        if let Some(sub_group) = group.sub_groups.get_mut(&loader_type) {
+                            if sub_group.try_drop_entry(key.clone()) {
+                                group.sub_groups.remove(&loader_type);
+                            }
+                        }
+                        if group.sub_groups.is_empty() {
+                            remove_group = true;
+                        }
+                    }
+                }
+
+                let entries = if remove_group {
+                    let mut entries = cache.entries.write().await;
+                    if let Some(group) = entries.0.get(&id) {
+                        if group.read().is_empty() {
+                            trace!(%id, "Clearing empty resource group");
+                            entries.remove_group(id);
+                        }
+                    }
+                    smol::lock::RwLockWriteGuard::downgrade(entries)
+                } else {
+                    cache.entries.read().await
+                };
+
+                let unwatches = cache.clear_unused_dependencies(
+                    key,
+                    &entries,
+                    &mut cache.dependencies.write(),
+                );
+                cache.sources.unwatch_bulk(unwatches).await;
+            }
+        }.instrument(info_span!("resource_drop", ?key));
+
+        self.executor.spawn(TaskPriority::Delayed(i64::MIN), task).detach();
+    }
+
     #[inline]
     pub fn clear(&self) {
         self.entries.write_blocking().clear();
+    }
+}
+
+struct CacheResourceDropHandler(Weak<Cache>);
+
+impl From<&Arc<Cache>> for CacheResourceDropHandler {
+    #[inline(always)]
+    fn from(value: &Arc<Cache>) -> Self {
+        Self(Arc::downgrade(&value))
+    }
+}
+
+impl<T: ?Sized + Send + Sync + 'static> ResourceDropHandler<T> for CacheResourceDropHandler {
+    fn handle_drop(&self, resource: &Resource<T>) {
+        if let Some(cache) = self.0.upgrade() {
+            cache.start_drop_task(resource.key().to_box());
+        }
     }
 }
 
@@ -1500,9 +2035,7 @@ impl Cache {
 pub struct ResourceLoadFuture<L: ?Sized + ResourceLoader> {
     cache: Arc<Cache>,
     id: ResourceId,
-    load_fn: Arc<dyn (Fn(
-        ResourceLoadContext,
-    ) -> BoxFuture<'static, Result<ResourceTaskData<L::Output>, ResourceLoadError>>) + Send + Sync + 'static>,
+    load_fn: Arc<dyn LoadFn<ResourceTaskResult<L::Output>>>,
     load_params: ResourceLoadParams<L>,
     waker: Arc<AtomicWaker>,
 }
@@ -1518,7 +2051,7 @@ where
 
         let entries = self.cache.entries_with_group_blocking(self.id);
         let group_lock = entries.group(self.id).unwrap();
-        let group = group_lock.upgradable_read_blocking();
+        let group = group_lock.upgradable_read();
 
         let maybe_result = match group.get(&self.load_params.loader) {
             Some(entry) => entry.try_get(),
@@ -1528,13 +2061,13 @@ where
         let (group, result) = match maybe_result {
             Some(result) => (group, result),
             None => {
-                let mut group = smol::lock::RwLockUpgradableReadGuard::upgrade_blocking(group);
+                let mut group = RwLockUpgradableReadGuard::upgrade(group);
                 let poll_result = match group.get_mut(&self.load_params.loader) {
-                    Some(entry) => entry.poll(None),
+                    Some(entry) => entry.poll(&self.cache, None),
                     None => Poll::Ready(EntryGetResult::Expired),
                 };
                 let result = ready!(poll_result);
-                (smol::lock::RwLockWriteGuard::downgrade_to_upgradable(group), result)
+                (RwLockWriteGuard::downgrade_to_upgradable(group), result)
             }
         };
 
@@ -1546,7 +2079,7 @@ where
                     "Entry expired, starting new load task",
                 );
                 // Expired, start a new load task
-                let mut group = smol::lock::RwLockUpgradableReadGuard::upgrade_blocking(group);
+                let mut group = RwLockUpgradableReadGuard::upgrade(group);
                 self.cache.start_load_task(
                     self.id,
                     self.load_params.clone(),
@@ -1569,11 +2102,13 @@ mod tests {
     use smol::io::AsyncReadExt;
     use smol_macros::test as smol_test;
     use std::fmt::Debug;
+    use std::ops::Bound;
     use std::time::Duration;
     use test_log::test as test_log;
 
+    use crate::resource::IdentityLoader;
+    use crate::resource::id::{ResourceIdChain, ResourceIdSelection};
     use crate::resource::manager::tests::prelude::*;
-    use crate::resource::{IdentityLoader, ResourceReadData};
 
     #[rstest]
     #[test_attr(test_log(apply(smol_test)))]
@@ -1723,7 +2258,7 @@ mod tests {
         assert_eq!(*value.read(), "value_1".to_owned());
         test_resource_ctx.data_maps[0].assert_watch("key", true);
         test_resource_ctx.data_maps[1].assert_watch("key", true);
-        test_resource_ctx.data_maps[2].assert_watch("key", false);
+        test_resource_ctx.data_maps[2].assert_watch("key", true);
     }
 
     #[rstest]
@@ -1758,11 +2293,114 @@ mod tests {
     }
 
     #[rstest]
+    #[case::first_found_all(
+        TestResLoader::new("key"),
+        ..,
+        "a",
+    )]
+    #[case::all_all(
+        TestResLoader::new_all("key"),
+        ..,
+        "abc",
+    )]
+    #[case::first_found_exact(
+        TestResLoader::new("key"),
+        ResourceIdChain::new("source-1"),
+        "b",
+    )]
+    #[case::all_exact(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1"),
+        "b",
+    )]
+    #[case::first_found_less_than(
+        TestResLoader::new("key"),
+        ..ResourceIdChain::new("source-1"),
+        "a",
+    )]
+    #[case::all_less_than(
+        TestResLoader::new_all("key"),
+        ..ResourceIdChain::new("source-1"),
+        "a",
+    )]
+    #[case::first_found_less_than_equal_to(
+        TestResLoader::new("key"),
+        ..=ResourceIdChain::new("source-1"),
+        "a",
+    )]
+    #[case::all_less_than_equal_to(
+        TestResLoader::new_all("key"),
+        ..=ResourceIdChain::new("source-1"),
+        "ab",
+    )]
+    #[case::first_found_greater_than(
+        TestResLoader::new("key"),
+        (Bound::Excluded(ResourceIdChain::new("source-1")), Bound::Unbounded),
+        "c",
+    )]
+    #[case::all_greater_than(
+        TestResLoader::new_all("key"),
+        (Bound::Excluded(ResourceIdChain::new("source-1")), Bound::Unbounded),
+        "c",
+    )]
+    #[case::first_found_greater_than_equal_to(
+        TestResLoader::new("key"),
+        ResourceIdChain::new("source-1")..,
+        "b",
+    )]
+    #[case::all_greater_than_equal_to(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1")..,
+        "bc",
+    )]
+    #[case::first_found_double_bounded(
+        TestResLoader::new("key"),
+        ResourceIdChain::new("source-1")..=ResourceIdChain::new("source-2"),
+        "b",
+    )]
+    #[case::all_double_bounded(
+        TestResLoader::new_all("key"),
+        ResourceIdChain::new("source-1")..=ResourceIdChain::new("source-2"),
+        "bc",
+    )]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_load_selection(
+        test_resource_ctx: TestResourceContext<3>,
+        #[case] loader: TestResLoader,
+        #[case] selection: impl Into<ResourceIdSelection>,
+        #[case] expected_value: impl Into<String>,
+    ) {
+        let id = loader.expected_id();
+
+        test_resource_ctx.data_maps[0].lock().insert(id, b"a", "h_a");
+        test_resource_ctx.data_maps[1].lock().insert(id, b"b", "h_b");
+        test_resource_ctx.data_maps[2].lock().insert(id, b"c", "h_c");
+        for data_map in &test_resource_ctx.data_maps {
+            data_map.assert_watch(id, false);
+        }
+
+        let value = test_resource_ctx.manager.get_with_loader_config(
+            id,
+            loader,
+            LoadConfigOptions {
+                selection: Some(selection.into()),
+                ..Default::default()
+            },
+        ).await.expect("Resource should load for 'key'");
+
+        assert_eq!(*value.read(), expected_value.into());
+
+        for data_map in &test_resource_ctx.data_maps {
+            data_map.assert_watch(id, true);
+        }
+    }
+
+    #[rstest]
     #[case::single(
         true, DependencyGraph::builder()
             .add(
                 res_key("a", &ref_loader!(():TestResLoader::new("b"))),
-                [res_key("b", &TestResLoader::new("b"))]
+                [(res_key("b", &TestResLoader::new("b")), DependencyType::Relaxed)]
             )
             .build(),
         [TestDataEntry::new("b", b"value", "h_value")],
@@ -1775,12 +2413,13 @@ mod tests {
             (res_key("b", &TestResLoader::new("b")), 1),
         ],
         [("a", 1), ("b", 1)],
+        [res_key("a", &ref_loader!(():TestResLoader::new("b")))],
     )]
     #[case::single_virtual(
         false, DependencyGraph::builder()
             .add(
                 res_key("a", &ref_loader!(VRef("b"):TestResLoader::new("b"))),
-                [res_key("b", &TestResLoader::new("b"))]
+                [(res_key("b", &TestResLoader::new("b")), DependencyType::Relaxed)]
             )
             .build(),
         [TestDataEntry::new("b", b"value", "h_value")],
@@ -1793,16 +2432,17 @@ mod tests {
             (res_key("b", &TestResLoader::new("b")), 1),
         ],
         [("a", 0), ("b", 1)],
+        [res_key("a", &ref_loader!(VRef("b"):TestResLoader::new("b")))],
     )]
     #[case::linear(
         true, DependencyGraph::builder()
             .add(
                 res_key("a", &ref_loader!(Ref:Ref:TestResLoader::new("c"))),
-                [res_key("b", &ref_loader!(():TestResLoader::new("c")))]
+                [(res_key("b", &ref_loader!(():TestResLoader::new("c"))), DependencyType::Relaxed)]
             )
             .add(
                 res_key("b", &ref_loader!(():TestResLoader::new("c"))),
-                [res_key("c", &TestResLoader::new("c"))]
+                [(res_key("c", &TestResLoader::new("c")), DependencyType::Relaxed)]
             )
             .build(),
         [TestDataEntry::new("c", b"value", "h_value")],
@@ -1818,35 +2458,39 @@ mod tests {
             (res_key("c", &TestResLoader::new("c")), 1),
         ],
         [("a", 1), ("b", 1), ("c", 1)],
+        [
+            res_key("a", &ref_loader!(Ref:Ref:TestResLoader::new("c"))),
+            res_key("b", &ref_loader!(():TestResLoader::new("c"))),
+        ],
     )]
     #[case::tree(
         true, DependencyGraph::builder()
             .add(
                 res_key("a1", &ref_loader!(():():StringLoader)),
                 [
-                    res_key("b1", &ref_loader!(():StringLoader)),
-                    res_key("b2", &ref_loader!(():StringLoader)),
+                    (res_key("b1", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
+                    (res_key("b2", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
                 ],
             )
             .add(
                 res_key("a2", &ref_loader!(():():StringLoader)),
                 [
-                    res_key("b1", &ref_loader!(():StringLoader)),
-                    res_key("b2", &ref_loader!(():StringLoader)),
+                    (res_key("b1", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
+                    (res_key("b2", &ref_loader!(():StringLoader)), DependencyType::Relaxed),
                 ],
             )
             .add(
                 res_key("b1", &ref_loader!(():StringLoader)),
                 [
-                    res_key("c1", &StringLoader),
-                    res_key("c2", &StringLoader),
+                    (res_key("c1", &StringLoader), DependencyType::Relaxed),
+                    (res_key("c2", &StringLoader), DependencyType::Relaxed),
                 ],
             )
             .add(
                 res_key("b2", &ref_loader!(():StringLoader)),
                 [
-                    res_key("c2", &StringLoader),
-                    res_key("c3", &StringLoader),
+                    (res_key("c2", &StringLoader), DependencyType::Relaxed),
+                    (res_key("c3", &StringLoader), DependencyType::Relaxed),
                 ],
             )
             .build(),
@@ -1883,6 +2527,12 @@ mod tests {
             (res_key("c3", &StringLoader), 1),
         ],
         [("a1", 1), ("a2", 1), ("b1", 1), ("b2", 1), ("c1", 1), ("c2", 1), ("c3", 1)],
+        [
+            res_key("a1", &ref_loader!(():():StringLoader)),
+            res_key("a2", &ref_loader!(():():StringLoader)),
+            res_key("b1", &ref_loader!(():StringLoader)),
+            res_key("b2", &ref_loader!(():StringLoader)),
+        ],
     )]
     #[case::diamond(
         true, DependencyGraph::builder()
@@ -1916,6 +2566,7 @@ mod tests {
             (res_key("c", &TestResChainLoader), 1),
         ],
         [("a", 1), ("b1", 1), ("b2", 1), ("b3", 1), ("c", 1)],
+        [res_key("a", &TestResChainLoader)],
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_load_dependencies<L, A>(
@@ -1926,6 +2577,7 @@ mod tests {
         #[case] expected_entries: impl IntoIterator<Item=ExpectedLoadInfo<L, A>>,
         #[case] expected_load_counts: impl IntoIterator<Item=(BoxedResKey, usize)>,
         #[case] expected_data_load_counts: impl IntoIterator<Item=(impl Into<ResourceId>, usize)>,
+        #[case] wait_drops: impl IntoIterator<Item=BoxedResKey>,
     )
     where
         L: ResourceLoader,
@@ -1961,7 +2613,158 @@ mod tests {
 
         // Drop any held resources and check again
         drop(values);
-        assert_eq!(&*test_resource_ctx.manager.dependencies.read(), &expected_graph);
+        timeout(async {
+            for key in wait_drops {
+                test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, 1).await;
+            }
+        }, Duration::from_millis(500)).await;
+        assert_eq!(&*test_resource_ctx.manager.dependencies.read(), &DependencyGraph::default());
+    }
+
+    #[rstest]
+    #[case::single_all(
+        [
+            (0, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("b", &StringLoader)]
+                )
+                .build()),
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("c", &StringLoader)]
+                )
+                .build()),
+            (2, DependencyGraph::builder()
+                .add(
+                    res_key("a", &ref_loader!(ARef:StringLoader)),
+                    [res_key("d", &StringLoader)]
+                )
+                .build()),
+        ],
+        [
+            (1, TestDataEntry::new("b", b"vB", "h_vB")),
+            (1, TestDataEntry::new("c", b"vC", "h_vC")),
+            (2, TestDataEntry::new("d", b"vD", "h_vD")),
+        ],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", ref_loader!(ARef:StringLoader)),
+            expected: ExpectedLoadResult::Ok(ExpectedResourceRef::new(vec![
+                "vB", "vC", "vD",
+            ])),
+        }],
+        [
+            (res_key("a", &ref_loader!(ARef:StringLoader)), 1),
+            (res_key("b", &StringLoader), 1),
+            (res_key("c", &StringLoader), 1),
+            (res_key("d", &StringLoader), 1),
+        ],
+        [
+            (0, "a", 1), (1, "a", 1), (2, "a", 1),
+            (1, "b", 1),
+            (1, "c", 1),
+            (2, "d", 1),
+        ],
+    )]
+    #[case::complex_all(
+        [
+            (0, DependencyGraph::builder()
+                .add(
+                    res_key("a", &TestAllResChainLoader),
+                    [
+                        res_key("b1", &TestAllResChainLoader),
+                        res_key("b3", &TestAllResChainLoader)
+                    ]
+                )
+                .build()),
+            (1, DependencyGraph::builder()
+                .add(
+                    res_key("a", &TestAllResChainLoader),
+                    [res_key("b2", &TestAllResChainLoader)]
+                )
+                .add(
+                    res_key("b2", &TestAllResChainLoader),
+                    [res_key("c", &TestAllResChainLoader)]
+                )
+                .build()),
+            (2, DependencyGraph::builder()
+                .add(
+                    res_key("b1", &TestAllResChainLoader),
+                    [res_key("d", &TestAllResChainLoader)]
+                )
+                .add(
+                    res_key("b3", &TestAllResChainLoader),
+                    [res_key("d", &TestAllResChainLoader)]
+                )
+                .build()),
+        ],
+        [
+            (2, TestDataEntry::new("c", b"vC", "h_vC")),
+            (0, TestDataEntry::new("d", b"vD", "h_vD")),
+        ],
+        [ExpectedLoadInfo {
+            load_info: TestLoadInfo::new("a", TestAllResChainLoader),
+            expected: ExpectedLoadResult::Ok(vec![
+                "a:b1:d:vD",
+                "a:b3:d:vD",
+                "a:b2:c:vC",
+            ]),
+        }],
+        [
+            (res_key("a", &TestAllResChainLoader), 1),
+            (res_key("b1", &TestAllResChainLoader), 1),
+            (res_key("b2", &TestAllResChainLoader), 1),
+            (res_key("b3", &TestAllResChainLoader), 1),
+            (res_key("c", &TestAllResChainLoader), 1),
+            (res_key("d", &TestAllResChainLoader), 1),
+        ],
+        [
+            (0, "a", 1), (1, "a", 1),
+            (2, "b1", 1),
+            (1, "b2", 1),
+            (2, "b3", 1),
+            (2, "c", 1),
+            (0, "d", 1),
+        ],
+    )]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_load_dependencies_multi_source<L, A>(
+        test_resource_ctx: TestResourceContext<3>,
+        #[case] dependency_graphs: impl IntoIterator<Item=(usize, DependencyGraph)>,
+        #[case] data_entries: impl IntoIterator<Item=(usize, TestDataEntry)>,
+        #[case] expected_entries: impl IntoIterator<Item=ExpectedLoadInfo<L, A>>,
+        #[case] expected_load_counts: impl IntoIterator<Item=(BoxedResKey, usize)>,
+        #[case] expected_data_load_counts: impl IntoIterator<Item=(usize, impl Into<ResourceId>, usize)>,
+    )
+    where
+        L: ResourceLoader,
+        L::Output: Debug + Sized,
+        A: Debug + PartialEq<L::Output>,
+    {
+        for (idx, dependency_graph) in dependency_graphs {
+            setup_dependency_data(&test_resource_ctx.data_maps[idx], &dependency_graph);
+        }
+        for (idx, entry) in data_entries {
+            let mut data_map = test_resource_ctx.data_maps[idx].lock();
+            data_map.insert(entry.id, entry.data, entry.hash);
+        }
+
+        let mut values = Vec::new();
+        for entry in expected_entries.into_iter() {
+            let result = test_resource_ctx.manager.get_with_loader(
+                entry.load_info.id,
+                entry.load_info.loader,
+            ).await;
+            values.push(entry.expected.assert_matches(result));
+        }
+
+        for (key, expected_count) in expected_load_counts.into_iter() {
+            test_resource_ctx.manager.test_ctx().sync_load.assert_count(&key, expected_count);
+        }
+        for (idx, id, expected_count) in expected_data_load_counts.into_iter() {
+            test_resource_ctx.data_maps[idx].assert_load_count(id, expected_count);
+        }
     }
 
     #[derive(Default)]
@@ -1974,7 +2777,7 @@ mod tests {
 
         async fn load(
             &self,
-            mut data: ResourceReadData,
+            mut data: ResourceLoadDataSet,
             ctx: &ResourceLoadContext,
         ) -> Result<Box<()>, ResourceLoadError> {
             let mut id_str = String::new();

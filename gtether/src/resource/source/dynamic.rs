@@ -9,86 +9,156 @@
 
 use async_trait::async_trait;
 use educe::Educe;
+use ordermap::OrderMap;
+use ouroboros::self_referencing;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::resource::id::ResourceId;
-use crate::resource::source::{ResourceDataResult, ResourceDataSource, ResourceSource};
-use crate::resource::watcher::ResourceWatcher;
-use crate::resource::ResourceLoadError;
+use crate::resource::id::{ResourceId, ResourceIdIndexedExt, ResourceIdSelectSlice};
+use crate::resource::source::{ResourceMetadata, ResourceMetadataAggregate, ResourceMetadataResult, ResourceSource};
+use crate::resource::watcher::{ResourceWatcher, ResourceWatcherUpdateLock};
+use crate::resource::{ResourceLoadError, ResourceLoaderSourceType};
 
-struct ResourceSourceDynamicState<S: ResourceSource> {
-    sources: RwLock<Vec<S>>,
-    watcher: ResourceWatcher,
+struct ResourceSourceDynamicState<S> {
+    data: RwLock<OrderMap<ResourceId, S>>,
+    watcher: RwLock<Option<Arc<ResourceWatcher>>>,
 }
 
 /// Read guard for [ResourceSourceDynamic].
 ///
-/// Provides a read-only dereference to the `Vec<>` of children sources.
-pub struct ResourceSourceDynamicReadGuard<'a, S: ResourceSource>(RwLockReadGuard<'a, Vec<S>>);
+/// Provides a read-only dereference to the [`OrderMap`] of children sources.
+pub struct ResourceSourceDynamicReadGuard<'a, S>(RwLockReadGuard<'a, OrderMap<ResourceId, S>>);
 
-impl<'a, S: ResourceSource> Deref for ResourceSourceDynamicReadGuard<'a, S> {
-    type Target = Vec<S>;
+impl<'a, S> Deref for ResourceSourceDynamicReadGuard<'a, S> {
+    type Target = OrderMap<ResourceId, S>;
 
-    #[inline]
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        self.0.deref()
+        &*self.0
     }
+}
+
+#[self_referencing]
+struct ResourceSourceDynamicWriteGuardInner<'a, S> {
+    data: RwLockWriteGuard<'a, OrderMap<ResourceId, S>>,
+    watcher: RwLockReadGuard<'a, Option<Arc<ResourceWatcher>>>,
+    #[borrows(watcher)]
+    #[covariant]
+    #[allow(unused)]
+    update_lock: Option<ResourceWatcherUpdateLock<'this>>,
 }
 
 /// Write guard for [ResourceSourceDynamic].
 ///
-/// In addition to providing a read-only dereference to the `Vec<>` of children sources, this guard
-/// also provides specific `mut` methods for inserting, pushing, and removing children.
-pub struct ResourceSourceDynamicWriteGuard<'a, S: ResourceSource> {
-    guard: RwLockWriteGuard<'a, Vec<S>>,
-    watcher: &'a ResourceWatcher,
-}
+/// In addition to providing a read-only dereference to the [`OrderMap`] of children sources, this
+/// guard also provides specific `mut` methods for inserting, pushing, and removing children.
+pub struct ResourceSourceDynamicWriteGuard<'a, S>(ResourceSourceDynamicWriteGuardInner<'a, S>);
 
-impl<'a, S: ResourceSource> Deref for ResourceSourceDynamicWriteGuard<'a, S> {
-    type Target = Vec<S>;
+impl<'a, S> Deref for ResourceSourceDynamicWriteGuard<'a, S> {
+    type Target = OrderMap<ResourceId, S>;
 
-    #[inline]
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        self.guard.deref()
+        &**self.0.borrow_data()
     }
 }
 
 impl<'a, S: ResourceSource> ResourceSourceDynamicWriteGuard<'a, S> {
+    fn new(
+        data: RwLockWriteGuard<'a, OrderMap<ResourceId, S>>,
+        watcher: RwLockReadGuard<'a, Option<Arc<ResourceWatcher>>>,
+    ) -> Self {
+        Self(ResourceSourceDynamicWriteGuardInnerBuilder {
+            data,
+            watcher,
+            update_lock_builder: |watcher| {
+                watcher.as_ref().map(|w| w.lock_updates())
+            },
+        }.build())
+    }
+
     /// Inserts a source at position `idx`, shifting all sources after it to the right.
     ///
-    /// See also: [`Vec::insert()`].
+    /// If a source already exists with the given ID, it will be replaced with the new source, and
+    /// moved to the given `idx`.
+    ///
+    /// See also: [`OrderMap::insert_before()`].
     ///
     /// # Panics
     ///
     /// Panics if `idx` > `len`.
-    #[inline]
-    pub fn insert(&mut self, idx: usize, source: S) {
-        self.watcher.insert_child(idx, source.watcher());
-        self.guard.insert(idx, source);
+    pub fn insert(
+        &mut self,
+        idx: usize,
+        src_id: impl Into<ResourceId>,
+        source: S,
+    ) -> Option<S> {
+        let src_id = src_id.into();
+        self.0.with_mut(|fields| {
+            let (idx, old_value) = fields.data.insert_before(idx, src_id, source);
+            fields.data[idx].set_watcher((**fields.watcher).clone());
+            if let Some(old_value) = &old_value {
+                old_value.set_watcher(None);
+            }
+            old_value
+        })
     }
 
     /// Appends a source to the back of the collection.
     ///
-    /// See also: [`Vec::push()`].
+    /// If a source already exists with the given ID, it will be removed first.
+    ///
+    /// See also: [`OrderMap::insert_before()`].
     #[inline]
-    pub fn push(&mut self, source: S) {
-        self.watcher.push_child(source.watcher());
-        self.guard.push(source);
+    pub fn push(
+        &mut self,
+        src_id: impl Into<ResourceId>,
+        source: S,
+    ) -> Option<S> {
+        let src_id = src_id.into();
+        self.0.with_mut(|fields| {
+            let len = fields.data.len();
+            let (idx, old_value) = fields.data.insert_before(len, src_id, source);
+            fields.data[idx].set_watcher((**fields.watcher).clone());
+            if let Some(old_value) = &old_value {
+                old_value.set_watcher(None);
+            }
+            old_value
+        })
     }
 
     /// Removes the source at position `idx`, shifting all sources after it to the left.
     ///
-    /// See also: [`Vec::remove()`].
+    /// Returns both the source and it's ID.
+    ///
+    /// See also: [`OrderMap::remove_index()`].
     ///
     /// # Panics
     ///
     /// Panics if `idx` is out of bounds.
-    #[inline]
-    pub fn remove(&mut self, idx: usize) -> S {
-        self.watcher.remove_child(idx);
-        self.guard.remove(idx)
+    pub fn remove(&mut self, idx: usize) -> (ResourceId, S) {
+        self.0.with_mut(|fields| {
+            let (src_id, source) = fields.data.remove_index(idx)
+                .expect("index out of bounds");
+            source.set_watcher(None);
+            (src_id, source)
+        })
+    }
+
+    /// Removes the source specified by `src_id` (if it exists), shifting all sources after it to
+    /// the left.
+    ///
+    /// Returns both the source and it's ID.
+    ///
+    /// See also: [`OrderMap::remove()`].
+    pub fn remove_by_id(&mut self, src_id: impl Into<ResourceId>) -> Option<(ResourceId, S)> {
+        let src_id = src_id.into();
+        self.0.with_mut(|fields| {
+            let source = fields.data.remove(&src_id)?;
+            source.set_watcher(None);
+            Some((src_id, source))
+        })
     }
 }
 
@@ -97,16 +167,25 @@ impl<'a> ResourceSourceDynamicWriteGuard<'a, Box<dyn ResourceSource>> {
     ///
     /// See [`Self::insert()`] for more.
     #[inline]
-    pub fn insert_dyn(&mut self, idx: usize, source: impl ResourceSource) {
-        self.insert(idx, Box::new(source))
+    pub fn insert_dyn(
+        &mut self,
+        idx: usize,
+        src_id: impl Into<ResourceId>,
+        source: impl ResourceSource,
+    ) -> Option<Box<dyn ResourceSource>> {
+        self.insert(idx, src_id, Box::new(source))
     }
 
     /// Appends a source dynamically.
     ///
     /// See [`Self::push()`] for more.
     #[inline]
-    pub fn push_dyn(&mut self, source: impl ResourceSource) {
-        self.push(Box::new(source))
+    pub fn push_dyn(
+        &mut self,
+        src_id: impl Into<ResourceId>,
+        source: impl ResourceSource,
+    ) -> Option<Box<dyn ResourceSource>> {
+        self.push(src_id, Box::new(source))
     }
 }
 
@@ -125,7 +204,7 @@ impl<S: ResourceSource> ResourceSourceDynamicHandle<S> {
     /// Get read access to the children resource sources.
     #[inline]
     pub fn read(&self) -> ResourceSourceDynamicReadGuard<'_, S> {
-        ResourceSourceDynamicReadGuard(self.0.sources.read())
+        ResourceSourceDynamicReadGuard(self.0.data.read())
     }
 
     /// Get write access to the children resource sources.
@@ -133,10 +212,10 @@ impl<S: ResourceSource> ResourceSourceDynamicHandle<S> {
     /// See [ResourceSourceDynamicWriteGuard] for specialized insert/push/remove methods.
     #[inline]
     pub fn write(&self) -> ResourceSourceDynamicWriteGuard<'_, S> {
-        ResourceSourceDynamicWriteGuard {
-            guard: self.0.sources.write(),
-            watcher: &self.0.watcher,
-        }
+        ResourceSourceDynamicWriteGuard::new(
+            self.0.data.write(),
+            self.0.watcher.read(),
+        )
     }
 }
 
@@ -158,8 +237,8 @@ impl<S: ResourceSource> Default for ResourceSourceDynamic<S> {
     fn default() -> Self {
         Self {
             state: Arc::new(ResourceSourceDynamicState {
-                sources: RwLock::new(vec![]),
-                watcher: ResourceWatcher::new(()),
+                data: RwLock::new(OrderMap::default()),
+                watcher: RwLock::new(None),
             })
         }
     }
@@ -176,29 +255,48 @@ impl<S: ResourceSource> ResourceSourceDynamic<S> {
 
 #[async_trait]
 impl<S: ResourceSource> ResourceSource for ResourceSourceDynamic<S> {
-    fn hash(&self, id: &ResourceId) -> Option<ResourceDataSource> {
-        for (idx, source) in self.state.sources.read().iter().enumerate() {
-            match source.hash(id) {
-                Some(s) => return Some(s.wrap(idx)),
-                None => continue,
-            }
-        }
-        None
-    }
-
-    async fn load(&self, id: &ResourceId) -> ResourceDataResult {
-        for (idx, source) in self.state.sources.read().iter().enumerate() {
-            match source.load(id).await {
-                Ok(data) => return Ok(data.wrap(idx)),
-                Err(ResourceLoadError::NotFound(_)) => continue,
+    async fn find_data(
+        &self,
+        id: ResourceId,
+        src_type: ResourceLoaderSourceType,
+        select: ResourceIdSelectSlice<'_>,
+    ) -> ResourceMetadataResult {
+        let mut output = vec![];
+        // TODO: is an async rwlock needed?
+        let data = self.state.data.read();
+        for (sub_select, _, src_id, source) in data.iter_id_select(select)? {
+            match source.find_data(id, src_type, sub_select).await {
+                Ok(metadata) => {
+                    let metadata = metadata.into_iter()
+                        .map(|m| m.wrap(src_id));
+                    match ResourceMetadata::aggregate(output, metadata, src_type) {
+                        ResourceMetadataAggregate::Yield(result) => return result,
+                        ResourceMetadataAggregate::Continue(aggregate) => {
+                            output = aggregate;
+                        },
+                    }
+                },
+                Err(ResourceLoadError::NotFound(_)) => {},
                 Err(e) => return Err(e),
             }
         }
-        Err(ResourceLoadError::NotFound(id.clone()))
+        if output.is_empty() {
+            Err(ResourceLoadError::NotFound(id))
+        } else {
+            Ok(output)
+        }
     }
 
-    fn watcher(&self) -> &ResourceWatcher {
-        &self.state.watcher
+    fn set_watcher(&self, new_watcher: Option<Arc<ResourceWatcher>>) {
+        let data = self.state.data.read();
+        let mut watcher = self.state.watcher.write();
+        {
+            let _update_lock = new_watcher.as_ref().map(|w| w.lock_updates());
+            for source in data.values() {
+                source.set_watcher(new_watcher.clone());
+            }
+        }
+        *watcher = new_watcher;
     }
 }
 
@@ -212,7 +310,7 @@ mod tests {
     use std::time::Duration;
     use test_log::test as test_log;
 
-    use crate::resource::manager::tests::{timeout, ExpectedDataEntry, ExpectedLoadResult, TestDataEntry, TestResLoader, TestResourceSource};
+    use crate::resource::manager::tests::{ExpectedDataEntry, ExpectedLoadResult, TestDataEntry, TestResLoader, TestResourceSource, timeout};
     use crate::resource::manager::{ResourceManager, ResourceManagerWorkerPriorityConfig};
     use crate::resource::res_key;
     use crate::worker::WorkerPool;
@@ -234,7 +332,7 @@ mod tests {
             .start();
 
         let manager = ResourceManager::builder()
-            .source(source)
+            .source("dynamic-source", source)
             .worker_config(
                 ResourceManagerWorkerPriorityConfig {
                     immediate: 2,
@@ -243,7 +341,8 @@ mod tests {
                 },
                 &worker_pool,
             )
-            .build();
+            .build()
+            .expect("ResourceManager should build");
 
         TestResourceDynamicContext {
             manager,
@@ -300,7 +399,7 @@ mod tests {
         #[case] expected_load_result: ExpectedLoadResult<String>,
     ) {
         let (source, data_map) = TestResourceSource::new();
-        test_resource_dynamic_ctx.handle.write().push_dyn(source);
+        test_resource_dynamic_ctx.handle.write().push_dyn("source", source);
 
         if let Some(start_data) = start_data {
             data_map.lock().insert(start_data.id, start_data.data, start_data.hash);
@@ -325,65 +424,115 @@ mod tests {
             data_map.lock().insert(start_data.id, start_data.data, start_data.hash);
         }
 
-        test_resource_dynamic_ctx.handle.write().push_dyn(source);
+        test_resource_dynamic_ctx.handle.write().push_dyn("source", source);
 
         assert_manager_load(&test_resource_dynamic_ctx.manager, key, expected_load_result, 1).await;
     }
 
     #[rstest]
     #[case::lower_priority_value_to_value(
-        false, ExpectedDataEntry::ok("key"), Some(ExpectedDataEntry::ok_new("key")), 0,
+        ExpectedDataEntry::ok("key"),
+        Some(TestDataEntry::new_value("key")),
+        ExpectedLoadResult::Ok(String::from("value")),
+        false,
     )]
     #[case::lower_priority_value_to_error(
-        false, ExpectedDataEntry::ok("key"), Some(ExpectedDataEntry::read_error_new("key")), 0,
+        ExpectedDataEntry::ok("key"),
+        Some(TestDataEntry::new_invalid("key")),
+        ExpectedLoadResult::Ok(String::from("value")),
+        false,
     )]
     #[case::lower_priority_value_to_none(
-        false, ExpectedDataEntry::ok("key"), None, 0,
+        ExpectedDataEntry::ok("key"),
+        None,
+        ExpectedLoadResult::Ok(String::from("value")),
+        false,
     )]
     #[case::lower_priority_error_to_value(
-        false, ExpectedDataEntry::read_error("key"), Some(ExpectedDataEntry::ok_new("key")), 0,
+        ExpectedDataEntry::read_error("key"),
+        Some(TestDataEntry::new_value("key")),
+        ExpectedLoadResult::ReadErr,
+        false,
     )]
     #[case::lower_priority_error_to_error(
-        false, ExpectedDataEntry::read_error("key"), Some(ExpectedDataEntry::read_error_new("key")), 0,
+        ExpectedDataEntry::read_error("key"),
+        Some(TestDataEntry::new_invalid("key")),
+        ExpectedLoadResult::ReadErr,
+        false,
     )]
     #[case::lower_priority_error_to_none(
-        false, ExpectedDataEntry::read_error("key"), None, 0,
+        ExpectedDataEntry::read_error("key"),
+        None,
+        ExpectedLoadResult::ReadErr,
+        false,
     )]
     #[case::higher_priority_value_to_value(
-        true, ExpectedDataEntry::ok("key"), Some(ExpectedDataEntry::ok_new("key")), 1,
+        ExpectedDataEntry::ok("key"),
+        Some(TestDataEntry::new_value("key")),
+        ExpectedLoadResult::Ok(String::from("new_value")),
+        true,
     )]
     #[case::higher_priority_value_to_error(
-        true, ExpectedDataEntry::ok("key"), Some(ExpectedDataEntry::read_error_new("key")), 1,
+        ExpectedDataEntry::ok("key"),
+        Some(TestDataEntry::new_invalid("key")),
+        ExpectedLoadResult::Ok(String::from("value")),
+        true,
     )]
     #[case::higher_priority_value_to_none(
-        true, ExpectedDataEntry::ok("key"), None, 0,
+        ExpectedDataEntry::ok("key"),
+        None,
+        ExpectedLoadResult::Ok(String::from("value")),
+        true,
     )]
     #[case::higher_priority_error_to_value(
-        true, ExpectedDataEntry::read_error("key"), Some(ExpectedDataEntry::ok_new("key")), 1,
+        ExpectedDataEntry::read_error("key"),
+        Some(TestDataEntry::new_value("key")),
+        ExpectedLoadResult::Ok(String::from("new_value")),
+        true,
     )]
     #[case::higher_priority_error_to_error(
-        true, ExpectedDataEntry::read_error("key"), Some(ExpectedDataEntry::read_error_new("key")), 1,
+        ExpectedDataEntry::read_error("key"),
+        Some(TestDataEntry::new_invalid("key")),
+        ExpectedLoadResult::ReadErr,
+        true,
     )]
     #[case::higher_priority_error_to_none(
-        true, ExpectedDataEntry::read_error("key"), None, 0,
+        ExpectedDataEntry::read_error("key"),
+        None,
+        ExpectedLoadResult::ReadErr,
+        true,
     )]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_dynamic_update_insert(
         test_resource_dynamic_ctx: TestResourceDynamicContext<Box<dyn ResourceSource>>,
-        #[case] insert_before: bool,
         #[case] start: ExpectedDataEntry<String>,
-        #[case] end: Option<ExpectedDataEntry<String>>,
-        #[case] wait_update_attempts: usize,
+        #[case] new_entry: Option<TestDataEntry>,
+        #[case] expected: ExpectedLoadResult<String>,
+        #[case] insert_before: bool,
     ) {
         let (main_source, main_data_map) = TestResourceSource::new();
+        let start_hash = start.entry.hash.clone();
+        let start_valid = match &start.expected {
+            ExpectedLoadResult::Ok(_) => true,
+            _ => false,
+        };
         main_data_map.lock().insert(start.entry.id.clone(), start.entry.data, start.entry.hash);
-        test_resource_dynamic_ctx.handle.write().push_dyn(main_source);
+        test_resource_dynamic_ctx.handle.write().push_dyn("main-source", main_source);
 
         let (new_source, new_data_map) = TestResourceSource::new();
-        let end = end.map(|end| {
-            new_data_map.lock().insert(end.entry.id.clone(), end.entry.data, end.entry.hash);
-            (end.entry.id, end.expected)
-        });
+        let (wait_count, update_count) = match new_entry {
+            Some(new_entry) => {
+                let (wait_count, update_count) = if start.entry.id == new_entry.id {
+                    let update_count = if start_valid && start_hash != new_entry.hash { 1 } else { 0 };
+                    (1, update_count)
+                } else {
+                    (0, 0)
+                };
+                new_data_map.lock().insert(new_entry.id, new_entry.data, new_entry.hash);
+                (wait_count, update_count)
+            },
+            None => (0, 0),
+        };
 
         main_data_map.assert_watch(start.entry.id.clone(), false);
         let key = res_key(start.entry.id, &TestResLoader::new(start.entry.id));
@@ -392,15 +541,15 @@ mod tests {
             TestResLoader::new(start.entry.id),
         ).await;
         let value = start.expected.assert_matches(result);
-        main_data_map.assert_watch(start.entry.id.clone(), true);
+        main_data_map.assert_watch(start.entry.id, true);
         test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.assert_count(&(), 0);
 
         {
             let _lock = test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.block().await;
             if insert_before {
-                test_resource_dynamic_ctx.handle.write().insert_dyn(0, new_source);
+                test_resource_dynamic_ctx.handle.write().insert_dyn(0, "new-source", new_source);
             } else {
-                test_resource_dynamic_ctx.handle.write().push_dyn(new_source);
+                test_resource_dynamic_ctx.handle.write().push_dyn("new-source", new_source);
             }
             if let ExpectedLoadResult::Ok(expected_value) = &start.expected {
                 let value = value.as_ref().unwrap();
@@ -408,85 +557,50 @@ mod tests {
             }
         }
 
-        if insert_before {
-            timeout(async {
-                test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
-                test_resource_dynamic_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_update_attempts).await;
-            }, Duration::from_millis(500)).await;
+        timeout(async {
+            test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_count).await;
+            test_resource_dynamic_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_count).await;
+        }, Duration::from_millis(500)).await;
+        test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, update_count);
 
-            if let Some((end_id, end_expected)) = end {
-                match end_expected {
+        match value {
+            Some(value) => {
+                match expected {
                     ExpectedLoadResult::Ok(expected_value) => {
-                        match value {
-                            Some(value) => {
-                                test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, 1);
-                                assert_eq!(*value.read(), expected_value.to_owned());
-                            },
-                            None => {
-                                test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
-                                let value = test_resource_dynamic_ctx.manager.get_with_loader(
-                                    end_id.clone(),
-                                    TestResLoader::new(end_id.clone()),
-                                ).await.expect(&format!("Resource should load for '{:#?}'", &end_id));
-                                assert_eq!(*value.read(), expected_value.to_owned());
-                            },
-                        }
-                        new_data_map.assert_watch(end_id.clone(), true);
-                        main_data_map.assert_watch(end_id.clone(), false);
+                        assert_eq!(*value.read(), expected_value);
                     },
-                    ExpectedLoadResult::NotFound(_) => unimplemented!(),
-                    ExpectedLoadResult::ReadErr => {
-                        match start.expected {
-                            ExpectedLoadResult::Ok(expected_value) => {
-                                test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, 1);
-                                let value = value.as_ref().unwrap();
-                                assert_eq!(*value.read(), expected_value);
-                                new_data_map.assert_watch(end_id.clone(), true);
-                                main_data_map.assert_watch(end_id.clone(), true);
-                            },
-                            ExpectedLoadResult::NotFound(_) => unimplemented!(),
-                            ExpectedLoadResult::ReadErr => {
-                                test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
-                                test_resource_dynamic_ctx.manager.get_with_loader(
-                                    end_id.clone(),
-                                    TestResLoader::new(end_id.clone()),
-                                ).await.expect_err(&format!("Resource should fail to load for '{:#?}'", &end_id));
-                                new_data_map.assert_watch(end_id.clone(), true);
-                                main_data_map.assert_watch(end_id.clone(), false);
-                            },
-                        }
-                    },
+                    _ => panic!("Non-Ok expected results not supported here"),
                 }
-            } else {
-                test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
-                new_data_map.assert_watch(start.entry.id.clone(), true);
-                main_data_map.assert_watch(start.entry.id.clone(), true);
-            }
-        } else {
-            // Nothing to await on
-            test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
-            new_data_map.assert_watch(start.entry.id.clone(), false);
-            main_data_map.assert_watch(start.entry.id.clone(), true);
-        }
+            },
+            None => {
+                let result = test_resource_dynamic_ctx.manager.get_with_loader(
+                    start.entry.id,
+                    TestResLoader::new(start.entry.id),
+                ).await;
+                expected.assert_matches(result);
+            },
+        };
+
+        main_data_map.assert_watch(start.entry.id, true);
+        new_data_map.assert_watch(start.entry.id, true);
     }
 
     #[rstest]
-    #[case::source_0(0, "value_1", 1, 0, [None, Some(true), Some(false), Some(false)])]
-    #[case::source_1(1, "value_2", 1, 1, [Some(true), None, Some(true), Some(false)])]
-    #[case::source_2(2, "value_1", 0, 0, [Some(true), Some(true), None, Some(false)])]
-    #[case::source_3(3, "value_1", 0, 0, [Some(true), Some(true), Some(false), None])]
+    #[case::source_0(0, "value_1", 0, 0)]
+    #[case::source_1(1, "value_2", 1, 1)]
+    #[case::source_2(2, "value_1", 1, 0)]
+    #[case::source_3(3, "value_1", 0, 0)]
     #[test_attr(test_log(apply(smol_test)))]
     async fn test_dynamic_update_remove(
         test_resource_dynamic_ctx: TestResourceDynamicContext<Box<dyn ResourceSource>>,
         #[case] remove_idx: usize,
         #[case] expected_value: &str,
-        #[case] wait_update_block: usize,
-        #[case] expected_update_count: usize,
-        #[case] expected_watches: [Option<bool>; 4],
+        #[case] wait_update_block_count: usize,
+        #[case] wait_update_count: usize,
     ) {
-        let data_maps = core::array::from_fn::<_, 4, _>(|_| {
+        let data_maps = core::array::from_fn::<_, 4, _>(|idx| {
             let (source, data_map) = TestResourceSource::new();
-            test_resource_dynamic_ctx.handle.write().push_dyn(source);
+            test_resource_dynamic_ctx.handle.write().push_dyn(format!("source-{idx}"), source);
             data_map
         });
 
@@ -502,16 +616,14 @@ mod tests {
         test_resource_dynamic_ctx.handle.write().remove(remove_idx);
 
         timeout(async {
-            test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_update_block).await;
+            test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_update_block_count).await;
+            test_resource_dynamic_ctx.manager.test_ctx().sync_update.wait_count(&key, wait_update_count).await;
         }, Duration::from_millis(500)).await;
-        test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, expected_update_count);
 
         assert_eq!(*value.read(), expected_value.to_owned());
 
-        for (idx, expected_watch) in expected_watches.into_iter().enumerate() {
-            if let Some(expected_watch) = expected_watch {
-                data_maps[idx].assert_watch("key", expected_watch);
-            }
+        for (idx, data_map) in data_maps.iter().enumerate() {
+            data_map.assert_watch("key", idx != remove_idx);
         }
     }
 }

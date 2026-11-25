@@ -18,7 +18,7 @@ pub enum TaskPriority {
 }
 
 impl PartialOrd for TaskPriority {
-    #[inline]
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -204,15 +204,15 @@ impl ManagerExecutor {
         let immediate = Executor::new_static_priority(
             priority_config.immediate,
             workers,
-        );
+        ).with_no_drop_drain();
         let delayed = Executor::new_static_priority(
             priority_config.delayed,
             workers,
-        );
+        ).with_no_drop_drain();
         let update = Executor::new_fifo(
             priority_config.update,
             workers,
-        );
+        ).with_no_drop_drain();
 
         Self {
             immediate,

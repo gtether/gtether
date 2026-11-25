@@ -44,6 +44,7 @@ chrono = { workspace = true }
 crossbeam = { workspace = true }
 educe = { workspace = true }
 flagset = { workspace = true }
+futures-channel = { workspace = true }
 futures-core = { workspace = true }
 futures-util = { workspace = true }
 game-networking-sockets = { workspace = true }
@@ -53,6 +54,7 @@ itertools = { workspace = true }
 nalgebra-glm = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-full = { workspace = true }
+ordermap = { workspace = true }
 ouroboros = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }

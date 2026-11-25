@@ -1,44 +1,43 @@
 use parking_lot::Mutex;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use tracing::{event, Level};
+use tracing::{Level, event};
+use vulkano::Validated;
 use vulkano::buffer::{BufferContents, Subbuffer};
 use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
 use vulkano::image::sampler::{Filter, Sampler, SamplerCreateInfo};
+use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::graphics::color_blend::{AttachmentBlend, ColorBlendAttachmentState, ColorBlendState};
 use vulkano::pipeline::graphics::input_assembly::InputAssemblyState;
 use vulkano::pipeline::graphics::multisample::MultisampleState;
 use vulkano::pipeline::graphics::rasterization::{CullMode, RasterizationState};
 use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition};
-use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::layout::PipelineDescriptorSetLayoutCreateInfo;
 use vulkano::pipeline::{Pipeline, PipelineBindPoint, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::render_pass::Subpass;
-use vulkano::Validated;
 use winit::event::ElementState;
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-use crate::console::log::ConsoleLogRecord;
+use crate::NonExhaustive;
 use crate::console::Console;
+use crate::console::log::ConsoleLogRecord;
 use crate::event::{Event, EventHandler};
 use crate::gui::input::{InputDelegateEvent, InputDelegateLock};
 use crate::gui::window::winit::WindowHandle;
+use crate::render::descriptor_set::EngineDescriptorSet;
 use crate::render::font::compositor::FontCompositor;
 use crate::render::font::layout::{LayoutAlignment, LayoutHorizontalAlignment, LayoutVerticalAlignment, TextLayout, TextLayoutCreateInfo};
-use crate::render::font::sheet::{FontSheet, FontSheetRenderer, UnicodeFontSheetMap};
+use crate::render::font::sheet::{FontSheet, FontSheetRenderer};
 use crate::render::font::size::{FontSize, FontSizer};
-use crate::render::font::Font;
+use crate::render::image::{EngineImageViewSampler, VKImageViewSource};
 use crate::render::pipeline::{EngineGraphicsPipeline, VKGraphicsPipelineSource, ViewportType};
 use crate::render::render_pass::EngineRenderHandler;
 use crate::render::uniform::Uniform;
 use crate::render::{FlatVertex, RenderTarget, Renderer, RendererStaleEvent, TexturedFlatVertex, VulkanoError};
 use crate::resource::{Resource, ResourceLoadError};
-use crate::NonExhaustive;
-use crate::render::descriptor_set::EngineDescriptorSet;
-use crate::render::image::{EngineImageViewSampler, VKImageViewSource};
 
 /// General alignment configuration for a [ConsoleGui] section.
 #[derive(Debug, Clone)]
@@ -222,18 +221,18 @@ impl Default for ConsoleGuiBackground {
 /// # use gtether::console::Console;
 /// use gtether::console::gui::ConsoleGui;
 /// # use gtether::gui::window::winit::WindowHandle;
-/// # use gtether::render::font::Font;
+/// # use gtether::render::font::sheet::FontSheet;
 /// # use gtether::render::render_pass::EngineRenderSubpassBuilder;
 /// # use gtether::resource::Resource;
 /// #
 /// # let console: Arc<Console> = return;
 /// # let window_handle: WindowHandle = return;
-/// # let font: Arc<Resource<dyn Font>> = return;
+/// # let font_sheet: Arc<Resource<FontSheet>> = return;
 /// # let render_subpass_builder: EngineRenderSubpassBuilder = return;
 ///
 /// let console_gui = ConsoleGui::builder(console.clone())
 ///     .window(&window_handle)
-///     .font(font.clone())
+///     .font_sheet(font_sheet.clone())
 ///     .build().unwrap();
 ///
 /// // Later, when building a render pass
@@ -247,16 +246,16 @@ impl Default for ConsoleGuiBackground {
 /// # use gtether::console::Console;
 /// use gtether::console::gui::ConsoleGui;
 /// # use gtether::gui::window::winit::WindowHandle;
-/// # use gtether::render::font::Font;
+/// # use gtether::render::font::sheet::FontSheet;
 /// # use gtether::resource::Resource;
 /// #
 /// # let console: Arc<Console> = return;
 /// # let window_1: WindowHandle = return;
 /// # let window_2: WindowHandle = return;
-/// # let font: Arc<Resource<dyn Font>> = return;
+/// # let font_sheet: Arc<Resource<FontSheet>> = return;
 ///
 /// let builder = ConsoleGui::builder(console.clone())
-///     .font(font.clone());
+///     .font_sheet(font_sheet.clone());
 ///
 /// let console_gui_1 = builder.window(&window_1).build().unwrap();
 /// let console_gui_2 = builder.window(&window_2).build().unwrap();
@@ -266,9 +265,6 @@ pub struct ConsoleGui {
     visible: AtomicBool,
     layout: ConsoleGuiLayout,
     background: ConsoleGuiBackground,
-    // Font is required here to keep the resource alive even if it's not used elsewhere
-    #[allow(unused)]
-    font: Arc<Resource<dyn Font>>,
     font_sheet: Arc<Resource<FontSheet>>,
     text_log: Mutex<TextLayout>,
     text_prompt: Mutex<TextLayout>,
@@ -354,7 +350,6 @@ impl ConsoleGui {
         window_handle: &WindowHandle,
         layout: ConsoleGuiLayout,
         background: ConsoleGuiBackground,
-        font: Arc<Resource<dyn Font>>,
         font_sheet: Arc<Resource<FontSheet>>,
     ) -> Arc<Self> {
         let delegate = window_handle.input_state().create_delegate();
@@ -370,7 +365,6 @@ impl ConsoleGui {
             visible: AtomicBool::new(false),
             layout,
             background,
-            font,
             font_sheet,
             text_log: Mutex::new(text_log),
             text_prompt: Mutex::new(text_prompt),
@@ -744,7 +738,7 @@ impl ConsoleBackgroundImageRenderer {
             ).unwrap(),
         ));
         let cb_sampler = sampler.clone();
-        image.image.attach_update_callback_blocking(move |image| {
+        image.image.attach_update_callback_blocking(move |image: Arc<Resource<dyn VKImageViewSource>>| {
             let cb_sampler = cb_sampler.clone();
             async move {
                 cb_sampler.set_image_view(image.read().image_view().clone());
@@ -978,7 +972,7 @@ pub struct ConsoleGuiBuilder {
     window_handle: Option<WindowHandle>,
     layout: Option<ConsoleGuiLayout>,
     background: Option<ConsoleGuiBackground>,
-    font: Option<Arc<Resource<dyn Font>>>,
+    font_sheet: Option<Arc<Resource<FontSheet>>>,
 }
 
 impl ConsoleGuiBuilder {
@@ -992,7 +986,7 @@ impl ConsoleGuiBuilder {
             window_handle: None,
             layout: None,
             background: None,
-            font: None,
+            font_sheet: None,
         }
     }
 
@@ -1031,8 +1025,8 @@ impl ConsoleGuiBuilder {
     /// This is a required parameter, and [Self::build()] will fail without it.
     ///
     /// [ft]: Font
-    pub fn font(&mut self, font: Arc<Resource<dyn Font>>) -> &mut Self {
-        self.font = Some(font);
+    pub fn font_sheet(&mut self, font_sheet: Arc<Resource<FontSheet>>) -> &mut Self {
+        self.font_sheet = Some(font_sheet);
         self
     }
 
@@ -1051,22 +1045,14 @@ impl ConsoleGuiBuilder {
             .ok_or(ConsoleGuiBuildError::MissingWindowParam)?;
         let layout = ConsoleGuiBuildError::check_layout(self.layout.clone().unwrap_or_default())?;
         let background = self.background.clone().unwrap_or_default();
-        let font = self.font.clone()
+        let font_sheet = self.font_sheet.clone()
             .ok_or(ConsoleGuiBuildError::MissingFontParam)?;
-
-        let font_sheet = FontSheet::from_font(
-            &font,
-            window_handle.renderer().clone(),
-            64.0,
-            Arc::new(UnicodeFontSheetMap::basic_latin()),
-        ).map_err(ConsoleGuiBuildError::ResourceLoadError)?;
 
         let console_gui = ConsoleGui::new(
             console,
             window_handle,
             layout,
             background,
-            font,
             font_sheet,
         );
 

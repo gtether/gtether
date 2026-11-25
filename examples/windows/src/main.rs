@@ -1,35 +1,36 @@
 extern crate nalgebra_glm as glm;
 
-use std::error::Error;
 use async_trait::async_trait;
 use glm::identity;
-use parking_lot::Mutex;
-use std::fmt::{Debug, Formatter};
-use std::num::NonZeroUsize;
-use std::sync::Arc;
-use tracing::{event, Level};
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::EnvFilter;
-use vulkano::format::Format;
-use vulkano::image::SampleCount;
-use vulkano::render_pass::{AttachmentDescription, AttachmentLoadOp, AttachmentStoreOp};
-
 use gtether::app::Application;
-use gtether::gui::input::{InputDelegateEvent, InputStateLayer, KeyCode};
-use gtether::gui::window::winit::{CreateWindowInfo, WindowAttributes, WinitDriver};
 use gtether::console::command::{Command, CommandError, CommandRegistry, CommandTree, ParamCountCheck};
 use gtether::console::gui::ConsoleGui;
 use gtether::console::log::{ConsoleLog, ConsoleLogLayer};
 use gtether::console::{Console, ConsoleStdinReader};
+use gtether::gui::input::{InputDelegateEvent, InputStateLayer, KeyCode};
+use gtether::gui::window::winit::{CreateWindowInfo, WindowAttributes, WinitDriver};
 use gtether::net::driver::NoNetDriver;
 use gtether::render::font::glyph::GlyphFontLoader;
+use gtether::render::font::sheet::{FontSheetLoader, UnicodeFontSheetMap};
 use gtether::render::render_pass::EngineRenderPassBuilder;
 use gtether::render::uniform::{Uniform, UniformSet};
 use gtether::resource::manager::ResourceManager;
 use gtether::resource::source::constant::ConstantResourceSource;
 use gtether::util::tick_loop::{TickLoopBuilder, TickLoopHandle};
-use gtether::{Engine, EngineBuilder};
 use gtether::worker::WorkerPool;
+use gtether::{Engine, EngineBuilder};
+use parking_lot::Mutex;
+use std::error::Error;
+use std::fmt::{Debug, Formatter};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use tracing::{Level, event};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
+use vulkano::format::Format;
+use vulkano::image::SampleCount;
+use vulkano::render_pass::{AttachmentDescription, AttachmentLoadOp, AttachmentStoreOp};
+
 use crate::render::ambient::{AmbientLight, AmbientRendererBootstrap};
 use crate::render::cube::CubeRendererBootstrap;
 use crate::render::directional::{DirectionalRendererBootstrap, PointLight};
@@ -269,11 +270,16 @@ impl Application for WindowsApp {
 
         let console_font = engine.resources().get_with_loader(
             "console_font",
-            GlyphFontLoader::new(window.renderer().clone()),
+            FontSheetLoader::new(
+                GlyphFontLoader::new(window.renderer().clone()),
+                window.renderer().clone(),
+                64.0,
+                Arc::new(UnicodeFontSheetMap::basic_latin()),
+            ),
         ).await.unwrap();
         let console_gui = ConsoleGui::builder(self.console.clone())
             .window(&window)
-            .font(console_font)
+            .font_sheet(console_font)
             .build().unwrap();
 
         let render_pass = EngineRenderPassBuilder::new(renderer.clone())
@@ -462,11 +468,11 @@ fn main() {
         .init();
 
     let resources = ResourceManager::builder()
-        .source(ConstantResourceSource::builder()
+        .source("builtin", ConstantResourceSource::builder()
             .resource("console_font", include_bytes!("RobotoMono/RobotoMono-VariableFont_wght.ttf"))
             .build())
         .worker_config((), &workers)
-        .build();
+        .build().unwrap();
 
     EngineBuilder::new()
         .app(app)

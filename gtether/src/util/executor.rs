@@ -173,7 +173,7 @@ impl<M: Metadata> Work for RunnableWrapper<M> {
     }
 }
 
-trait ExecutorType: Send + Sync + 'static {
+trait Strategy: Send + Sync + 'static {
     type Metadata: Metadata;
     type Queue: PriorityQueue<RunnableWrapper<Self::Metadata>>;
 
@@ -188,7 +188,7 @@ pub struct StaticPriority<P: HasStaticPriority + Send + Sync + 'static> {
     queue: StaticPriorityQueue<RunnableWrapper<StaticMetadata<P>>>,
 }
 
-impl<P: HasStaticPriority + Send + Sync + 'static> ExecutorType for StaticPriority<P> {
+impl<P: HasStaticPriority + Send + Sync + 'static> Strategy for StaticPriority<P> {
     type Metadata = StaticMetadata<P>;
     type Queue = StaticPriorityQueue<RunnableWrapper<Self::Metadata>>;
 
@@ -205,7 +205,7 @@ pub struct DynamicPriority<P: HasDynamicPriority + Send + Sync + 'static> {
     queue: DynamicPriorityQueue<RunnableWrapper<DynamicMetadata<P>>>,
 }
 
-impl<P: HasDynamicPriority + Send + Sync + 'static> ExecutorType for DynamicPriority<P> {
+impl<P: HasDynamicPriority + Send + Sync + 'static> Strategy for DynamicPriority<P> {
     type Metadata = DynamicMetadata<P>;
     type Queue = DynamicPriorityQueue<RunnableWrapper<Self::Metadata>>;
 
@@ -226,7 +226,7 @@ pub struct Fifo {
     queue: StaticPriorityQueue<RunnableWrapper<FifoMetadata>>,
 }
 
-impl ExecutorType for Fifo {
+impl Strategy for Fifo {
     type Metadata = FifoMetadata;
     type Queue = StaticPriorityQueue<RunnableWrapper<Self::Metadata>>;
 
@@ -235,17 +235,17 @@ impl ExecutorType for Fifo {
     }
 }
 
-struct StateInner<S: ExecutorType> {
+struct StateInner<S: Strategy> {
     scheduled: S,
     active_tasks: Vec<WorkTask<()>>,
 }
 
-struct State<S: ExecutorType> {
+struct State<S: Strategy> {
     inner: Mutex<Option<StateInner<S>>>,
     waker: AtomicWaker,
 }
 
-impl<S: ExecutorType> State<S> {
+impl<S: Strategy> State<S> {
     fn new(inner: S) -> Self {
         Self {
             inner: Mutex::new(Some(StateInner {
@@ -270,7 +270,7 @@ impl<S: ExecutorType> State<S> {
     }
 }
 
-impl<S: ExecutorType> WorkSource for State<S> {
+impl<S: Strategy> WorkSource for State<S> {
     fn find_work(&self) -> FindWorkResult {
         let mut guard = self.inner.lock();
         let inner = match &mut *guard {
@@ -344,15 +344,34 @@ impl<S: ExecutorType> WorkSource for State<S> {
 /// being actively executed, changing its priority will not immediately stop its execution, but the
 /// next time the task is yielded its priority will be re-evaluated and another task may take its
 /// place.
+///
+/// # Drop Behavior
+///
+/// When dropped, an executor will drain the active queue of tasks and wait for each of them to
+/// yield, at which point they will be dropped. Note that this does not guarantee all active tasks
+/// _complete_, but only that they will be dropped before the executor finishes dropping. This
+/// ensures that future lifetimes will never outlive the executor's lifetime.
+///
+/// <div class="warning">
+/// Because executors wait for any active tasks to yield, if a task contains the final cyclic shared
+/// reference an executor and drops it, the drop logic of the executor will deadlock while waiting
+/// for its own task to complete! Keep careful track of shared references to ensure no tasks hold
+/// a reference to their own executor in order to avoid this.
+///
+/// Alternatively, if your executor is `'static`, you can disable the drop logic with
+/// [`Executor::with_no_drop_drain()`]. This is allowed because all contained futures will be
+/// `'static`, and are therefore allowed to outlive the executor.
+/// </div>
 #[allow(private_bounds)]
-pub struct Executor<'a, S: ExecutorType> {
+pub struct Executor<'a, S: Strategy> {
     state: Arc<State<S>>,
     active: Arc<Mutex<Slab<Waker>>>,
+    no_drop_drain: bool,
     _marker: PhantomData<&'a ()>,
 }
 
 #[allow(private_bounds)]
-impl<'a, S: ExecutorType> Executor<'a, S> {
+impl<'a, S: Strategy> Executor<'a, S> {
     /// Returns `true` if there are no unfinished tasks.
     pub fn is_empty(&self) -> bool {
         self.active.lock().is_empty()
@@ -374,12 +393,17 @@ impl<'a, S: ExecutorType> Executor<'a, S> {
 
         // SAFETY:
         //
-        // `future` is not `'static`, but we make sure that the `Runnable` does
+        // When `future` is not `'static`, we make sure that the `Runnable` does
         // not outlive `'a`. When the executor is dropped, workers are stopped
         // and the `active` field is drained, waking all of its `Waker`s. Then,
         // the queue inside the `Executor` is drained of all of its runnables.
         // This ensures that runnables are dropped and this precondition is
         // satisfied.
+        //
+        // When the executor is `'static`, the above drop behavior can be disabled
+        // and runnables dropped without being finished. This is only valid and
+        // allowed when the executor is `'static`, as that enforces `future` to
+        // be `'static`.
         //
         // `self.schedule()` is `Send`, `Sync` and `'static`, as checked below.
         // Therefore, we do not need to worry about what is done with the
@@ -406,6 +430,29 @@ impl<'a, S: ExecutorType> Executor<'a, S> {
     }
 }
 
+#[allow(private_bounds)]
+impl<S: Strategy> Executor<'static, S> {
+    /// Disable on-drop draining of the active queue.
+    ///
+    /// By default, executors will drain the active queue on drop, and wait for any active futures
+    /// to yield. This does not mean the futures are guaranteed to complete, but it allows them to
+    /// be returned to the executor's control and dropped. This is done in order to ensure
+    /// non-`'static` futures are properly dropped before the executor is, otherwise they may
+    /// outlive their defined lifetime.
+    ///
+    /// When the executor uses a `'static` lifetime, this guarantee is no longer needed, as it
+    /// enforces the futures to also be `'static`. In this situation, the above drop behavior can
+    /// be disabled, and the executor will *not* wait for the active futures to yield. This may be
+    /// desirable under situations where the executor can drop from within one of its tasks, due
+    /// to circular references. Under normal circumstances, this would cause a deadlock in the
+    /// executor's drop logic.
+    pub fn with_no_drop_drain(mut self) -> Self {
+        // SAFETY: this is only allowed when the executor's lifetime is `'static`
+        self.no_drop_drain = true;
+        self
+    }
+}
+
 impl<'a, P: HasStaticPriority + Send + Sync + 'static> Executor<'a, StaticPriority<P>> {
     /// Create a new static priority executor.
     pub fn new_static_priority<PP>(pool_priority: PP, worker_pool: &WorkerPool<PP>) -> Self
@@ -421,6 +468,7 @@ impl<'a, P: HasStaticPriority + Send + Sync + 'static> Executor<'a, StaticPriori
         Self {
             state,
             active: Default::default(),
+            no_drop_drain: false,
             _marker: PhantomData,
         }
     }
@@ -484,6 +532,7 @@ impl<'a, P: HasDynamicPriority + Send + Sync + 'static> Executor<'a, DynamicPrio
         Self {
             state,
             active: Default::default(),
+            no_drop_drain: false,
             _marker: PhantomData,
         }
     }
@@ -547,6 +596,7 @@ impl<'a> Executor<'a, Fifo> {
         Self {
             state,
             active: Default::default(),
+            no_drop_drain: false,
             _marker: PhantomData,
         }
     }
@@ -594,7 +644,7 @@ impl<'a> Executor<'a, Fifo> {
     }
 }
 
-impl<S: ExecutorType> Drop for Executor<'_, S> {
+impl<S: Strategy> Drop for Executor<'_, S> {
     fn drop(&mut self) {
         let state = self.state.inner.lock().take();
 
@@ -613,11 +663,17 @@ impl<S: ExecutorType> Drop for Executor<'_, S> {
 
             // Wait for any currently active tasks to complete; these will drop on completion since
             // we have now removed the queue from the shared state
-            let mut active_tasks = state.active_tasks.into_iter()
-                .collect::<FuturesUnordered<_>>();
-            future::block_on(async move {
-                while let Some(_) = active_tasks.next().await {}
-            });
+            if self.no_drop_drain {
+                // SAFETY: this is only allowed if the executor lifetime is `'static`, which means
+                //  the futures that it contains are safe to outlive the executor
+                state.active_tasks.clear();
+            } else {
+                let mut active_tasks = state.active_tasks.into_iter()
+                    .collect::<FuturesUnordered<_>>();
+                future::block_on(async move {
+                    while let Some(_) = active_tasks.next().await {}
+                });
+            }
         }
     }
 }
