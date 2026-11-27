@@ -328,8 +328,9 @@ struct HostCommand {
     client: Arc<Engine<ReversiClient>>,
 }
 
+#[async_trait]
 impl Command for HostCommand {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::OneOf(vec![
             ParamCountCheck::Equal(0),
             ParamCountCheck::Equal(1),
@@ -363,8 +364,9 @@ struct ConnectCommand {
     client: Arc<Engine<ReversiClient>>,
 }
 
+#[async_trait]
 impl Command for ConnectCommand {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::OneOf(vec![
             ParamCountCheck::Equal(0),
             ParamCountCheck::Equal(1),
@@ -393,8 +395,9 @@ struct CloseCommand {
     client: Arc<Engine<ReversiClient>>,
 }
 
+#[async_trait]
 impl Command for CloseCommand {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::Equal(0).check(parameters.len() as u32)?;
         self.client.app().close(self.client.net());
         Ok(())
@@ -408,8 +411,9 @@ struct NameCommand {
     client: Arc<Engine<ReversiClient>>,
 }
 
+#[async_trait]
 impl Command for NameCommand {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::Equal(1).check(parameters.len() as u32)?;
         self.client.app().set_preferred_name(&parameters[0]);
         Ok(())

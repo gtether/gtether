@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -147,6 +148,7 @@ impl Error for CommandError {
 /// Command that can be executed to trigger custom logic.
 ///
 /// Must be Send + Sync.
+#[async_trait]
 pub trait Command: Debug + Send + Sync + 'static {
     /// Handle the execution of this command.
     ///
@@ -158,7 +160,7 @@ pub trait Command: Debug + Send + Sync + 'static {
     ///
     /// The input parameters are expected to NOT include the command name, but start after said
     /// command name.
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError>;
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError>;
 
     /// Retrieve auto-complete options for this command.
     ///
@@ -311,14 +313,15 @@ impl CommandRegistry for CommandTree {
     }
 }
 
+#[async_trait]
 impl Command for CommandTree {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         if parameters.len() < 1 {
             return Err(CommandError::InvalidParameter("".into()))
         }
 
         match self.get(&parameters[0]) {
-            Some(command) => command.handle(&parameters[1..]),
+            Some(command) => command.handle(&parameters[1..]).await,
             None => Err(CommandError::InvalidParameter(parameters[0].clone())),
         }
     }
@@ -344,18 +347,24 @@ impl Command for CommandTree {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::{Display};
-    use std::ptr;
-    use parking_lot::RwLock;
     use super::*;
+
+    use macro_rules_attribute::apply;
+    use parking_lot::RwLock;
+    use rstest::rstest;
+    use smol_macros::test as smol_test;
+    use std::fmt::Display;
+    use std::ptr;
+    use test_log::test as test_log;
 
     #[derive(Default, Debug)]
     struct StoreCommand {
         value: RwLock<Option<String>>,
     }
 
+    #[async_trait]
     impl Command for StoreCommand {
-        fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+        async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
             ParamCountCheck::Range{min: 1, max: 2}.check(parameters.len() as u32)?;
 
             match parameters[0].as_str() {
@@ -409,37 +418,39 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_command_success() {
+    #[rstest]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_command_success() {
         let command = StoreCommand::default();
 
         assert_eq!(command.value.read().clone(), None);
 
-        command.handle(&["set".into(), "a".into()])
+        command.handle(&["set".into(), "a".into()]).await
             .expect("Command should succeed");
         assert_eq!(command.value.read().clone(), Some("a".to_owned()));
 
-        command.handle(&["set".into(), "b".into()])
+        command.handle(&["set".into(), "b".into()]).await
             .expect("Command should succeed");
         assert_eq!(command.value.read().clone(), Some("b".to_owned()));
 
-        command.handle(&["clear".into()])
+        command.handle(&["clear".into()]).await
             .expect("Command should succeed");
         assert_eq!(command.value.read().clone(), None);
     }
 
-    #[test]
-    fn test_command_invalid_params() {
+    #[rstest]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_command_invalid_params() {
         let command = StoreCommand::default();
 
         assert_matches!(
-            command.handle(&[])
+            command.handle(&[]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameterCount {actual: 0, compare_op: ParamCountCheck::Range{min: 1, max: 2}}
         );
 
         assert_matches!(
-            command.handle(&["invalid".into()])
+            command.handle(&["invalid".into()]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameter(param) => {
                 assert_eq!(param, "invalid");
@@ -447,19 +458,19 @@ mod tests {
         );
 
         assert_matches!(
-            command.handle(&["set".into()])
+            command.handle(&["set".into()]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameterCount {actual: 1, compare_op: ParamCountCheck::Equal(2)}
         );
 
         assert_matches!(
-            command.handle(&["set".into(), "val".into(), "extra".into()])
+            command.handle(&["set".into(), "val".into(), "extra".into()]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameterCount {actual: 3, compare_op: ParamCountCheck::Range{min: 1, max: 2}}
         );
 
         assert_matches!(
-            command.handle(&["clear".into(), "extra".into()])
+            command.handle(&["clear".into(), "extra".into()]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameterCount {actual: 2, compare_op: ParamCountCheck::Equal(1)}
         );
@@ -479,18 +490,20 @@ mod tests {
     #[derive(Default, Debug)]
     struct FailCommand;
 
+    #[async_trait]
     impl Command for FailCommand {
-        fn handle(&self, _parts: &[String]) -> Result<(), CommandError> {
+        async fn handle(&self, _parts: &[String]) -> Result<(), CommandError> {
             Err(CommandError::CommandFailure(Box::new(CommandFailure {})))
         }
     }
 
-    #[test]
-    fn test_command_failure() {
+    #[rstest]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_command_failure() {
         let command = FailCommand::default();
 
         assert_matches!(
-            command.handle(&[])
+            command.handle(&[]).await
                 .expect_err("Command should fail"),
             CommandError::CommandFailure(error) => {
                 assert_eq!(error.to_string(), "Command failed".to_owned());
@@ -501,8 +514,9 @@ mod tests {
     #[derive(Default, Debug)]
     struct NoOpCommand;
 
+    #[async_trait]
     impl Command for NoOpCommand {
-        fn handle(&self, _parts: &[String]) -> Result<(), CommandError> {
+        async fn handle(&self, _parts: &[String]) -> Result<(), CommandError> {
             Ok(())
         }
     }
@@ -617,18 +631,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_command_map_handle() {
+    #[rstest]
+    #[test_attr(test_log(apply(smol_test)))]
+    async fn test_command_map_handle() {
         let commands = create_nested_command_map();
 
-        commands.handle(&["sub".into(), "noop".into()])
+        commands.handle(&["sub".into(), "noop".into()]).await
             .expect("Command should succeed");
-        commands.handle(&["sub".into(), "noop2".into()])
+        commands.handle(&["sub".into(), "noop2".into()]).await
             .expect("Command should succeed");
-        commands.handle(&["sub".into(), "noop3".into()])
+        commands.handle(&["sub".into(), "noop3".into()]).await
             .expect("Command should succeed");
         assert_matches!(
-            commands.handle(&["sub".into(), "invalid".into()])
+            commands.handle(&["sub".into(), "invalid".into()]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameter(param) => {
                 assert_eq!(param, "invalid");
@@ -636,14 +651,14 @@ mod tests {
         );
 
         assert_matches!(
-            commands.handle(&["fail".into()])
+            commands.handle(&["fail".into()]).await
                 .expect_err("Command should fail"),
             CommandError::CommandFailure(error) => {
                 assert_eq!(error.to_string(), "Command failed".to_owned());
             }
         );
         assert_matches!(
-            commands.handle(&["invalid".into()])
+            commands.handle(&["invalid".into()]).await
                 .expect_err("Command should fail"),
             CommandError::InvalidParameter(param) => {
                 assert_eq!(param, "invalid");

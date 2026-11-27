@@ -1,18 +1,21 @@
-use std::{io, thread};
-use std::sync::Arc;
+use async_task::Task;
 use parking_lot::{RwLock, RwLockWriteGuard};
-
-use tracing::{event, Level};
+use std::sync::Arc;
+use std::{io, thread};
+use tracing::{Level, event};
 
 use crate::console::command::{Command, CommandError, CommandRegisterError, CommandRegistry, CommandTree};
 use crate::console::log::ConsoleLog;
+use crate::util::executor::{Executor, FifoExecutor, FifoMetadata};
 use crate::util::priority::HasStaticPriority;
-use crate::worker::{WorkQueue, WorkTask, WorkerPool};
+use crate::worker::WorkerPool;
 
 pub mod command;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod log;
+
+pub type CommandTask = Task<Result<(), CommandError>, FifoMetadata>;
 
 /// Struct representing a game "console".
 ///
@@ -22,7 +25,7 @@ pub mod log;
 pub struct Console {
     commands: Arc<RwLock<CommandTree>>,
     log: Arc<ConsoleLog>,
-    work_queue: Arc<WorkQueue>,
+    executor: FifoExecutor<'static>,
 }
 
 impl Console {
@@ -41,18 +44,14 @@ impl Console {
     ///
     /// If no commands are found, or there is otherwise an error with command execution, will log a
     /// warning event with the details.
-    pub fn handle_command(&self, command: String) -> WorkTask<Result<(), CommandError>> {
+    pub fn handle_command(&self, command: String) {
         let commands = self.commands.clone();
-        // TODO: Commands should probably be modified to be async, so they can't dominate a shared
-        //  worker pool
-        self.work_queue.execute(move || {
+        self.executor.spawn(async move {
             let parts = shlex::split(&command).unwrap();
-            commands.read().handle(parts.as_slice())
-                .map_err(|err| {
-                    event!(Level::WARN, "Command failed: {err}");
-                    err
-                })
-        })
+            if let Err(err) = commands.read().handle(parts.as_slice()).await {
+                event!(Level::WARN, "Command failed: {err}");
+            }
+        }).detach();
     }
 
     /// Get a [ConsoleCommandRegistry] that can register commands to this [Console].
@@ -108,7 +107,7 @@ impl Console {
 #[derive(Default)]
 pub struct ConsoleBuilder<'a> {
     log: Option<ConsoleLog>,
-    work_queue_builder: Option<Box<dyn (FnOnce() -> Arc<WorkQueue>) + 'a>>,
+    executor_builder: Option<Box<dyn (FnOnce() -> FifoExecutor<'static>) + 'a>>,
 }
 
 impl<'a> ConsoleBuilder<'a> {
@@ -131,23 +130,24 @@ impl<'a> ConsoleBuilder<'a> {
     where
         PP: HasStaticPriority + Send + Sync + 'static,
     {
-        self.work_queue_builder = Some(Box::new(move || {
-            let work_queue = Arc::new(WorkQueue::new());
-            workers.insert_source(pool_priority, Arc::downgrade(&work_queue));
-            work_queue
+        self.executor_builder = Some(Box::new(move || {
+            Executor::new_fifo(
+                pool_priority,
+                workers,
+            ).with_no_drop_drain()
         }));
         self
     }
 
     /// Build the [Console] and consume this builder.
     pub fn build(self) -> Console {
-        let work_queue_builder = self.work_queue_builder
+        let executor_builder = self.executor_builder
             .expect(".worker_config() is required");
-        let work_queue = work_queue_builder();
+        let executor = executor_builder();
         Console {
             commands: Arc::new(RwLock::new(CommandTree::default())),
             log: Arc::new(self.log.unwrap_or_default()),
-            work_queue,
+            executor,
         }
     }
 }
@@ -160,7 +160,8 @@ impl<'a> ConsoleBuilder<'a> {
 /// # Examples
 ///
 /// ```
-/// # use gtether::console::command::{Command, CommandError};
+/// # use async_trait::async_trait;
+/// use gtether::console::command::{Command, CommandError};
 /// # use gtether::console::Console;
 /// use gtether::console::command::CommandRegistry;
 /// # use gtether::worker::WorkerPool;
@@ -168,8 +169,9 @@ impl<'a> ConsoleBuilder<'a> {
 /// # #[derive(Debug)]
 /// # struct MyCommand {}
 /// #
+/// # #[async_trait]
 /// # impl Command for MyCommand {
-/// #     fn handle(&self, parameters: &[String]) -> Result<(), CommandError> { Ok(()) }
+/// #     async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> { Ok(()) }
 /// #     fn options(&self, parameters: &[String]) -> Vec<String> { Vec::new() }
 /// # }
 /// #
@@ -243,7 +245,7 @@ impl ConsoleStdinReader {
             for line in io::stdin().lines() {
                 // If there is an error, it will already have been logged, and we don't want to do
                 // anything more.
-                let _ = console.handle_command(line.unwrap());
+                console.handle_command(line.unwrap());
             }
         });
     }

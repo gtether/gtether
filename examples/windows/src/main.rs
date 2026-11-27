@@ -43,8 +43,9 @@ struct AmbientLightCommand {
     ambient_light: Arc<Uniform<AmbientLight>>,
 }
 
+#[async_trait]
 impl Command for AmbientLightCommand {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::Equal(3).check(parameters.len() as u32)?;
 
         let r: f32 = parameters[0].parse()
@@ -65,8 +66,9 @@ struct PointLightListCommand<const CAP: usize> {
     point_lights: Arc<UniformSet<PointLight, CAP>>,
 }
 
+#[async_trait]
 impl<const CAP: usize> Command for PointLightListCommand<CAP> {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::Equal(0).check(parameters.len() as u32)?;
 
         for (idx, point_light) in self.point_lights.read().iter().enumerate() {
@@ -82,8 +84,9 @@ struct PointLightDeleteCommand<const CAP: usize> {
     point_lights: Arc<UniformSet<PointLight, CAP>>,
 }
 
+#[async_trait]
 impl<const CAP: usize> Command for PointLightDeleteCommand<CAP> {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::Equal(1).check(parameters.len() as u32)?;
 
         let mut point_lights = self.point_lights.write();
@@ -108,8 +111,9 @@ struct PointLightAddCommand<const CAP: usize> {
     point_lights: Arc<UniformSet<PointLight, CAP>>,
 }
 
+#[async_trait]
 impl<const CAP: usize> Command for PointLightAddCommand<CAP> {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::OneOf(vec![
             ParamCountCheck::Equal(3),
             ParamCountCheck::Equal(6),
@@ -154,8 +158,9 @@ impl Debug for ConsoleDumpCommand {
     }
 }
 
+#[async_trait]
 impl Command for ConsoleDumpCommand {
-    fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
+    async fn handle(&self, parameters: &[String]) -> Result<(), CommandError> {
         ParamCountCheck::OneOf(vec![
             ParamCountCheck::Equal(0),
             ParamCountCheck::Equal(1),

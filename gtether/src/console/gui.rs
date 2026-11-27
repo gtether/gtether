@@ -401,7 +401,7 @@ impl ConsoleGui {
                                         input.clear();
                                         cmd
                                     };
-                                    let _ = gui.console.handle_command(cmd);
+                                    gui.console.handle_command(cmd);
                                     true
                                 } else {
                                     false
