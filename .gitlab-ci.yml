@@ -46,8 +46,12 @@ test-gtether:
         matrix:
           - TARGET:
             - x86_64-unknown-linux-gnu
+  variables:
+    RUSTC_BOOTSTRAP: 1
+    RUST_LOG: "gtether=trace"
   script:
-    - cargo +nightly test --package gtether --all-features --release -- --format=json -Z unstable-options --report-time | junitify --out test-results
+    - cargo test --package gtether --all-features --release -- --show-output --format=json -Z unstable-options --report-time | tee test-results.json
+    - cat test-results.json | cargo2junit > test-results.xml
   cache:
     key: "${CI_COMMIT_REF_NAME}-${TARGET}"
     policy: pull
@@ -56,7 +60,7 @@ test-gtether:
   artifacts:
     when: always
     reports:
-      junit: test-results/*.xml
+      junit: test-results.xml
 
 release-gtether-docs:
   extends:
