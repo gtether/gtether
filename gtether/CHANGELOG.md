@@ -1,4 +1,25 @@
-## [0.2.3] - 2026-03-12
+## [0.3.0] - 2026-11-28
+
+### 🚀 Features
+
+- *(resource)* Add more retry conditions to future adapters
+- *(resource)* [**breaking**] Cache resources by type in addition to id
+- *(resource)* Add virtual loaders
+- *(resource)* [**breaking**] Remove ResourceSource::hash()
+- *(resource)* Add enhanced ID components
+- *(resource)* [**breaking**] Replace source idxs with ids
+- *(resource)* Add "All" loader source type
+- *(resource)* [**breaking**] Add strictness types to dependency graph
+- *(console)* [**breaking**] Make console commands async
+
+### 🐛 Bug Fixes
+
+- *(executor)* Allow cyclic references for static executors
+
+### 🧪 Testing
+
+- *(resource)* Add context to timeout blocks
+## [gtether_derive-v0.2.3] - 2026-03-12
 
 ### 🚀 Features
 
@@ -12,6 +33,7 @@
 ### ⚙️ Miscellaneous Tasks
 
 - Add todo reminder for future console enhancements
+- Release 0.2.3
 ## [gtether_derive-v0.2.2] - 2026-02-21
 
 ### 🐛 Bug Fixes
