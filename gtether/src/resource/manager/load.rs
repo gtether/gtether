@@ -2126,7 +2126,10 @@ mod tests {
         drop(fut);
 
         timeout(
-            assert_manager_drops(test_resource_ctx.manager),
+            |ctx| {
+                ctx.set_current("manager-drop");
+                assert_manager_drops(test_resource_ctx.manager)
+            },
             Duration::from_secs(5),
         ).await;
     }
@@ -2613,8 +2616,10 @@ mod tests {
 
         // Drop any held resources and check again
         drop(values);
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
             for key in wait_drops {
+                ctx.set_current(format!("wait-drop-{key:?}"));
                 test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, 1).await;
             }
         }, Duration::from_millis(500)).await;

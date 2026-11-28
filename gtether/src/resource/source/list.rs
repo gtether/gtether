@@ -191,8 +191,11 @@ mod tests {
             }
         }
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_list_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_list_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
         }, Duration::from_millis(500)).await;
         match end.expected {
@@ -279,8 +282,11 @@ mod tests {
         test_resource_list_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
 
         update.apply(&test_resource_list_ctx.data_maps);
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_list_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_list_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
         }, Duration::from_millis(500)).await;
 

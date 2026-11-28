@@ -325,7 +325,10 @@ mod tests {
         test_resource_ctx.data_maps[0].lock().insert("key", b"new_value", "h_new_value");
 
         timeout(
-            assert_manager_drops(test_resource_ctx.manager),
+            |ctx| {
+                ctx.set_current("manager-drop");
+                assert_manager_drops(test_resource_ctx.manager)
+            },
             Duration::from_secs(5),
         ).await;
     }
@@ -426,8 +429,11 @@ mod tests {
             }
         }
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_count).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_count).await;
         }, Duration::from_millis(500)).await;
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, expected_update_count);
@@ -469,7 +475,8 @@ mod tests {
         test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_load_watch);
 
         drop(value);
-        timeout(async {
+        timeout(|ctx| async move {
+            ctx.set_current(format!("wait-drop-{key:?}"));
             test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, expected_drop_count).await;
         }, Duration::from_millis(500)).await;
         test_resource_ctx.data_maps[0].assert_watch(start_expected.load_info.id, expected_drop_watch);
@@ -520,8 +527,11 @@ mod tests {
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
 
         update.apply(&test_resource_ctx.data_maps);
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
         }, Duration::from_millis(500)).await;
 
@@ -557,9 +567,13 @@ mod tests {
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&id_loader_key, 0);
 
         test_resource_ctx.data_maps[0].lock().insert("key", b"new_value", "h_new_value");
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            ctx.set_current(format!("sync-update-{string_loader_key:?}"));
             test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&string_loader_key, 1).await;
+            ctx.set_current(format!("sync-update-{id_loader_key:?}"));
             test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&id_loader_key, 1).await;
         }, Duration::from_millis(500)).await;
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&string_loader_key, 1);
@@ -637,8 +651,11 @@ mod tests {
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, 0);
 
         update.apply(&test_resource_ctx.data_maps);
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_ctx.manager.test_ctx().sync_update.wait_attempts(&key, 1).await;
         }, Duration::from_millis(500)).await;
 
@@ -669,8 +686,11 @@ mod tests {
         assert_eq!(*value.read(), "value".to_owned());
 
         test_resource_ctx.data_maps[0].lock().insert("key", b"new_value", new_hash);
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, expected_update_count).await;
         }, Duration::from_millis(500)).await;
         test_resource_ctx.manager.test_ctx().sync_update.assert_count(&key, expected_update_count);
@@ -957,8 +977,10 @@ mod tests {
             values.push(value);
         }
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
             for key in wait_drops {
+                ctx.set_current(format!("wait-drop-{key:?}"));
                 test_resource_ctx.manager.test_ctx().sync_drop.wait_count(&key, 1).await;
             }
         }, Duration::from_millis(500)).await;
@@ -967,9 +989,12 @@ mod tests {
         test_resource_ctx.manager.test_ctx().clear();
         update.apply(&test_resource_ctx.data_maps);
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
             for key in wait_updates {
+                ctx.set_current(format!("sync-update-{key:?}"));
                 test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, 1).await;
             }
         }, Duration::from_millis(500)).await;
@@ -1172,9 +1197,12 @@ mod tests {
             }
         }
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_ctx.manager.test_ctx().sync_update_block.wait_count(&(), 1).await;
             for (key, count) in wait_counts {
+                ctx.set_current(format!("sync-update-{key:?}"));
                 test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, count).await;
             }
         }, Duration::from_millis(500)).await;

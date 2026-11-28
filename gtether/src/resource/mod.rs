@@ -1153,7 +1153,11 @@ mod tests {
         let key = res_key("key", &TestResLoader::new("key"));
         test_resource_ctx.data_maps[0].lock().insert("key", b"new_value", "h_new_value");
         timeout(
-            test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, 1),
+            |ctx| async {
+                let ctx = ctx;
+                ctx.set_current(format!("sync-update-{key:?}"));
+                test_resource_ctx.manager.test_ctx().sync_update.wait_count(&key, 1).await;
+            },
             Duration::from_millis(200),
         ).await;
 

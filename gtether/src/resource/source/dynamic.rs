@@ -557,8 +557,11 @@ mod tests {
             }
         }
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_count).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_dynamic_ctx.manager.test_ctx().sync_update.wait_attempts(&key, wait_count).await;
         }, Duration::from_millis(500)).await;
         test_resource_dynamic_ctx.manager.test_ctx().sync_update.assert_count(&key, update_count);
@@ -615,8 +618,11 @@ mod tests {
 
         test_resource_dynamic_ctx.handle.write().remove(remove_idx);
 
-        timeout(async {
+        timeout(|ctx| async {
+            let ctx = ctx;
+            ctx.set_current("sync-update-block");
             test_resource_dynamic_ctx.manager.test_ctx().sync_update_block.wait_count(&(), wait_update_block_count).await;
+            ctx.set_current(format!("sync-update-{key:?}"));
             test_resource_dynamic_ctx.manager.test_ctx().sync_update.wait_count(&key, wait_update_count).await;
         }, Duration::from_millis(500)).await;
 

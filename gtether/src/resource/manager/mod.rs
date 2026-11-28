@@ -578,12 +578,46 @@ pub mod tests {
     use crate::resource::source::{ResourceMetadata, ResourceMetadataResult, ResourceSource, ResourceUpdate};
     use crate::resource::{BoxedResKey, Resource, ResourceLoadDataSet, ResourceLoadError, ResourceLoadResult, ResourceLoaderDefault, ResourceLoaderSourceType, res_key};
 
-    pub(in crate::resource) async fn timeout<T>(fut: impl Future<Output = T>, time: Duration) -> T {
-        let timeout_fn = async move {
-            Timer::after(time).await;
-            panic!("Timeout reached: {time:?}");
+    pub(in crate::resource) struct TimeoutContext {
+        current: Mutex<String>,
+    }
+
+    impl Default for TimeoutContext {
+        #[inline]
+        fn default() -> Self {
+            Self {
+                current: Mutex::new(String::new()),
+            }
+        }
+    }
+
+    impl TimeoutContext {
+        #[inline]
+        pub fn set_current(&self, action: impl Into<String>) {
+            *self.current.lock() = action.into();
+        }
+
+        #[inline]
+        pub fn get_current(&self) -> String {
+            self.current.lock().clone()
+        }
+    }
+
+    pub(in crate::resource) async fn timeout<F, Fut, T>(f: F, time: Duration) -> T
+    where
+        F: FnOnce(Arc<TimeoutContext>) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let ctx = Arc::new(TimeoutContext::default());
+        let timeout_fn = {
+            let ctx = ctx.clone();
+            async move {
+                Timer::after(time).await;
+                let current = ctx.get_current();
+                panic!("Timeout reached: {time:?}, Context: {current}");
+            }
         };
-        fut.or(timeout_fn).await
+        f(ctx).or(timeout_fn).await
     }
 
     pub(in crate::resource) async fn assert_manager_drops(manager: Arc<ResourceManager>) {
@@ -1788,7 +1822,10 @@ pub mod tests {
         test_resource_ctx: TestResourceContext<1>,
     ) {
         timeout(
-            assert_manager_drops(test_resource_ctx.manager),
+            |ctx| {
+                ctx.set_current("manager-drop");
+                assert_manager_drops(test_resource_ctx.manager)
+            },
             Duration::from_secs(5),
         ).await;
     }
