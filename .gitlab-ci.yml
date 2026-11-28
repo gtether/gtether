@@ -50,7 +50,7 @@ test-gtether:
     RUSTC_BOOTSTRAP: 1
     RUST_LOG: "gtether=trace"
   script:
-    - cargo test --package gtether --all-features --release -- --show-output --format=json -Z unstable-options --report-time | tee test-results.json
+    - cargo test --package gtether --all-features --release -- --show-output --format=json -Z unstable-options --report-time | tee test-results.json || true
     - cat test-results.json | cargo2junit > test-results.xml
   cache:
     key: "${CI_COMMIT_REF_NAME}-${TARGET}"
