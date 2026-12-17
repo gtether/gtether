@@ -1,3 +1,8 @@
+## [gtether_derive-v0.3.0] - 2026-11-28
+
+### ⚙️ Miscellaneous Tasks
+
+- Release 0.3.0
 ## [gtether_derive-v0.2.3] - 2026-03-12
 
 ### ⚙️ Miscellaneous Tasks

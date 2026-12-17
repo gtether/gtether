@@ -1,4 +1,14 @@
-## [0.3.0] - 2026-11-28
+## [0.3.1] - 2026-12-17
+
+### 🚀 Features
+
+- *(resource)* Add smart pointer imps for ResourceUpdateCallback
+
+### 🐛 Bug Fixes
+
+- *(resource)* Make NonExhaustive members public
+- *(resource)* Correctly handle ModifyKind::Any in fs resource source
+## [gtether_derive-v0.3.0] - 2026-11-28
 
 ### 🚀 Features
 
@@ -19,6 +29,10 @@
 ### 🧪 Testing
 
 - *(resource)* Add context to timeout blocks
+
+### ⚙️ Miscellaneous Tasks
+
+- Release 0.3.0
 ## [gtether_derive-v0.2.3] - 2026-03-12
 
 ### 🚀 Features
