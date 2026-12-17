@@ -10,18 +10,19 @@
 //! [eds]: crate::render::descriptor_set::EngineDescriptorSet
 
 use ahash::RandomState;
+use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::fmt::Debug;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use vulkano::descriptor_set::layout::DescriptorSetLayoutBinding;
+use std::sync::atomic::{AtomicU64, Ordering};
 use vulkano::descriptor_set::WriteDescriptorSet;
+use vulkano::descriptor_set::layout::DescriptorSetLayoutBinding;
 use vulkano::image::sampler::Sampler;
 use vulkano::image::view::ImageView;
 
 use crate::render::descriptor_set::VKDescriptorSource;
-use crate::resource::Resource;
+use crate::resource::{Resource, ResourceUpdateCallback};
 
 /// Helper struct for maintaining a Vulkan image sampler.
 ///
@@ -96,6 +97,17 @@ impl VKDescriptorSource for EngineImageViewSampler {
     #[inline]
     fn update_descriptor_source(&self, _frame_idx: usize) -> u64 {
         self.hash.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl<S> ResourceUpdateCallback<S> for EngineImageViewSampler
+where
+    S: VKImageViewSource + ?Sized + 'static,
+{
+    async fn execute(&self, image: Arc<Resource<S>>) -> bool {
+        self.set_image_view(image.read().image_view().clone());
+        true
     }
 }
 
@@ -191,13 +203,7 @@ impl<I: VKImageViewSource + 'static> EngineResourceImages<I> {
         });
 
         for res in &val.resources {
-            let cb_val = val.clone();
-            res.attach_update_callback_blocking(move |_| {
-                let async_val = cb_val.clone();
-                async move {
-                    async_val.calc_hash();
-                }
-            })
+            res.attach_update_callback_blocking(Arc::downgrade(&val));
         }
 
         val.calc_hash();
@@ -228,5 +234,13 @@ impl<I: VKImageViewSource + 'static> VKDescriptorSource for EngineResourceImages
     #[inline]
     fn update_descriptor_source(&self, _frame_idx: usize) -> u64 {
         self.hash.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl<I: VKImageViewSource + 'static> ResourceUpdateCallback<I> for EngineResourceImages<I> {
+    async fn execute(&self, _resource: Arc<Resource<I>>) -> bool {
+        self.calc_hash();
+        true
     }
 }

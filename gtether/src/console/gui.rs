@@ -737,13 +737,7 @@ impl ConsoleBackgroundImageRenderer {
                 }
             ).unwrap(),
         ));
-        let cb_sampler = sampler.clone();
-        image.image.attach_update_callback_blocking(move |image: Arc<Resource<dyn VKImageViewSource>>| {
-            let cb_sampler = cb_sampler.clone();
-            async move {
-                cb_sampler.set_image_view(image.read().image_view().clone());
-            }
-        });
+        image.image.attach_update_callback_blocking(Arc::downgrade(&sampler));
 
         let alpha = Arc::new(Uniform::new(
             renderer.device().clone(),
