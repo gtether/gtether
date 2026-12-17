@@ -190,7 +190,7 @@ pub use task::{FallibleManagerTask, ManagerTask};
 /// with all `None` values replaced by the proper defaults. Note that the defaults may change
 /// depending on other loading context - such as whether it's a top-level load or a sub-load -
 /// which is why this struct is separate from [LoadConfig].
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct LoadConfigOptions {
     /// Execution priority for the load task.
     ///
@@ -212,7 +212,19 @@ pub struct LoadConfigOptions {
     /// Defaults to [DependencyType::Strict].
     pub dependency_type: Option<DependencyType>,
 
-    _ne: NonExhaustive,
+    pub _ne: NonExhaustive,
+}
+
+impl Default for LoadConfigOptions {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            priority: None,
+            selection: None,
+            dependency_type: None,
+            _ne: NonExhaustive(()),
+        }
+    }
 }
 
 /// Configuration used to modify resource loading.
@@ -226,7 +238,7 @@ pub struct LoadConfig {
     /// Only sources that fall within this selection will be queried for raw resource data.
     pub selection: ResourceIdSelection,
 
-    _ne: NonExhaustive,
+    pub _ne: NonExhaustive,
 }
 
 /// Centralized management of resource loading and caching.
@@ -368,7 +380,7 @@ impl ResourceManager {
         let config = LoadConfig {
             priority: load_config.priority.unwrap_or_else(LoadPriority::immediate),
             selection: load_config.selection.unwrap_or_else(ResourceIdSelection::all),
-            _ne: Default::default(),
+            _ne: NonExhaustive(()),
         };
         let load_params = ResourceLoadParams {
             loader: Arc::new(loader),
