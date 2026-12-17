@@ -18,10 +18,10 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{info, trace, warn};
 
-use crate::resource::id::{ResourceId, ResourceIdSelectSlice};
 use crate::resource::ResourceLoaderSourceType;
+use crate::resource::id::{ResourceId, ResourceIdSelectSlice};
 use crate::resource::source::dynamic::{ResourceSourceDynamic, ResourceSourceDynamicHandle, ResourceSourceDynamicReadGuard, ResourceSourceDynamicWriteGuard};
 use crate::resource::source::{ResourceMetadataResult, ResourceSource};
 use crate::resource::watcher::ResourceWatcher;
@@ -328,9 +328,10 @@ impl<S: ResourceSourceFile> ResourceSourceFiles<S> {
                 };
 
                 for mut event in events {
+                    trace!(?event, "Resource source file event triggered");
                     match event.kind {
                         EventKind::Create(_) |
-                        EventKind::Modify(ModifyKind::Data(_)) => {
+                        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any) => {
                             for path in &event.paths {
                                 Self::reload_file_path(&handle, path);
                             }

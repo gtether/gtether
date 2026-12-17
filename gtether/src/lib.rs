@@ -552,5 +552,5 @@ impl<A: Application> EngineBuilder<A> {
 /// This allows structures to be created via a constructor function or by update syntax in
 /// combination with `Default::default()`. Copied from and inspired by Vulkano's NonExhaustive.
 ///
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NonExhaustive(pub(crate) ());

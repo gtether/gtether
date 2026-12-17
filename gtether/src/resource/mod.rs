@@ -34,8 +34,9 @@ use std::hash::{Hash, Hasher};
 use std::io::IoSliceMut;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::task::{Context, Poll, ready};
 use tracing::trace;
 
@@ -54,7 +55,7 @@ pub mod watcher;
 /// used if a fully custom type is not required.
 #[async_trait]
 pub trait ResourceUpdateCallback<T: ?Sized + Send + Sync + 'static>: Send + Sync + 'static {
-    async fn execute(&self, resource: Arc<Resource<T>>);
+    async fn execute(&self, resource: Arc<Resource<T>>) -> bool;
 }
 
 #[async_trait]
@@ -62,11 +63,38 @@ impl<T, F, Fut> ResourceUpdateCallback<T> for F
 where
     T: ?Sized + Send + Sync + 'static,
     F: (Fn(Arc<Resource<T>>) -> Fut) + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
 {
     #[inline]
-    async fn execute(&self, resource: Arc<Resource<T>>) {
-        Box::pin((*self)(resource)).await;
+    async fn execute(&self, resource: Arc<Resource<T>>) -> bool {
+        Box::pin((*self)(resource)).await
+    }
+}
+
+#[async_trait]
+impl<T, C> ResourceUpdateCallback<T> for Arc<C>
+where
+    T: ?Sized + Send + Sync + 'static,
+    C: ResourceUpdateCallback<T> + ?Sized,
+{
+    #[inline(always)]
+    async fn execute(&self, resource: Arc<Resource<T>>) -> bool {
+        self.deref().execute(resource).await
+    }
+}
+
+#[async_trait]
+impl<T, C> ResourceUpdateCallback<T> for Weak<C>
+where
+    T: ?Sized + Send + Sync + 'static,
+    C: ResourceUpdateCallback<T> + ?Sized,
+{
+    #[inline]
+    async fn execute(&self, resource: Arc<Resource<T>>) -> bool {
+        match self.upgrade() {
+            Some(callback) => callback.deref().execute(resource).await,
+            None => false,
+        }
     }
 }
 
@@ -157,9 +185,17 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
     }
 
     pub(in crate::resource) async fn execute_update_callbacks(self: &Arc<Self>) {
-        let update_callbacks = self.update_callbacks.lock().await;
-        for update_callback in &*update_callbacks {
-            update_callback.execute(self.clone()).await;
+        let mut update_callbacks = self.update_callbacks.lock().await;
+        let mut remove_indices = vec![];
+        for (idx, update_callback) in update_callbacks.iter().enumerate() {
+            if !update_callback.execute(self.clone()).await {
+                remove_indices.push(idx);
+            }
+        }
+        for idx in remove_indices.into_iter().rev() {
+            // we don't care about ordering except that the correct indices are removed, and
+            // swap_remove() only modifies order _past_ the removed index
+            update_callbacks.swap_remove(idx);
         }
     }
 
@@ -1147,6 +1183,7 @@ mod tests {
             let updated_cb = updated_cb.clone();
             async move {
                 updated_cb.store(true, Ordering::Relaxed);
+                true
             }
         }).await;
 

@@ -8,6 +8,7 @@
 //! [f]: crate::render::font::Font
 
 use async_trait::async_trait;
+use educe::Educe;
 use std::sync::Arc;
 use tracing::warn;
 use vulkano::buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage, Subbuffer};
@@ -35,7 +36,7 @@ use crate::render::font::Font;
 use crate::render::font::compositor::FontRenderer;
 use crate::render::font::layout::PositionedChar;
 use crate::render::font::size::FontSizer;
-use crate::render::image::EngineImageViewSampler;
+use crate::render::image::{EngineImageViewSampler, VKImageViewSource};
 use crate::render::pipeline::{EngineGraphicsPipeline, VKGraphicsPipelineSource, ViewportType};
 use crate::render::{EngineDevice, FlatVertex, RenderTarget, Renderer, RendererPostEvent, VulkanoError};
 use crate::resource::manager::ResourceLoadContext;
@@ -131,9 +132,13 @@ impl FontSheetMap for UnicodeFontSheetMap {
 ///  * [FontSizer] used to size and position rendered text using this [FontSheet]
 ///
 /// [f]: crate::render::font::Font
+#[derive(Educe)]
+#[educe(Debug)]
 pub struct FontSheet {
+    #[educe(Debug(ignore))]
     font: Arc<Resource<dyn Font>>,
     sheet: Arc<ImageView>,
+    #[educe(Debug(ignore))]
     mapper: Arc<dyn FontSheetMap>,
     sizer: Arc<dyn FontSizer>,
 }
@@ -163,10 +168,6 @@ impl FontSheet {
         &self.font
     }
 
-    /// A Vulkan ImageView for the array of glyph images this [FontSheet] represents.
-    #[inline]
-    pub fn image_view(&self) -> &Arc<ImageView> { &self.sheet }
-
     /// [FontSheetMap] for this [FontSheet].
     #[inline]
     pub fn mapper(&self) -> &Arc<dyn FontSheetMap> { &self.mapper }
@@ -174,6 +175,12 @@ impl FontSheet {
     /// [FontSizer] for this [FontSheet].
     #[inline]
     pub fn sizer(&self) -> &Arc<dyn FontSizer> { &self.sizer }
+}
+
+impl VKImageViewSource for FontSheet {
+    fn image_view(&self) -> &Arc<ImageView> {
+        &self.sheet
+    }
 }
 
 /// [ResourceLoader] for a [FontSheet].
@@ -433,13 +440,7 @@ impl FontSheetRenderer {
                 }
             ).unwrap(),
         ));
-        let update_font_sampler = font_sampler.clone();
-        font_sheet.attach_update_callback_blocking(move |font_sheet: Arc<Resource<FontSheet>>| {
-            let update_font_sampler = update_font_sampler.clone();
-            async move {
-                update_font_sampler.set_image_view(font_sheet.read().image_view().clone());
-            }
-        });
+        font_sheet.attach_update_callback_blocking(Arc::downgrade(&font_sampler));
 
         let glyph_buffer = FlatVertex::buffer(
             renderer.device().memory_allocator().clone(),
